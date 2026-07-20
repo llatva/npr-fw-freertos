@@ -53,7 +53,7 @@ Features:
 Both interfaces support identical commands:
 
 ```
-help, ?, apua     - Show command list (apua = Finnish for help)
+help, ?, apua     - Show command list
 version           - Firmware version
 status            - Detailed modem status (enhanced)
 who               - Detailed client information (enhanced)
@@ -69,7 +69,6 @@ set <param> <val> - Set parameter (see below)
 reset_to_default  - Factory reset
 reboot            - System restart
 exit, logout      - Close connection
-73                - Ham radio goodbye
 ```
 
 ### Enhanced Status Command

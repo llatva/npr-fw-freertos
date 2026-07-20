@@ -22,7 +22,7 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 cd "$SCRIPT_DIR"
 
 ###############################################################################
-# Download FreeRTOS Kernel LTS 11.1.0
+# Download FreeRTOS Kernel LTS 11.3.0
 ###############################################################################
 
 echo -e "${YELLOW}[1/3] Downloading FreeRTOS Kernel LTS...${NC}"
@@ -36,7 +36,7 @@ else
     cd Middleware
     
     echo "Cloning FreeRTOS kernel repository..."
-    git clone --branch V11.1.0 --depth 1 \
+    git clone --branch V11.3.0 --depth 1 \
         https://github.com/FreeRTOS/FreeRTOS-Kernel.git FreeRTOS
     
     cd FreeRTOS
@@ -47,6 +47,7 @@ else
     rm -rf Demo
     rm -rf docs
     rm -f .gitignore
+    rm -rf .git
     
     cd ../..
     
