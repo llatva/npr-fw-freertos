@@ -53,9 +53,9 @@ extern uint16_t RX_FIFO_SIZE_ACTIVE;
 #define ETHERNET_TX_QUEUE_SIZE_EXTERNAL  2   /* Always used */
 
 /* Packet buffer sizes - always use external sizes (SRAM mandatory) */
-#define RADIO_PACKET_DATA_SIZE_INTERNAL   256  /* Not used (kept for compatibility) */
+#define RADIO_PACKET_DATA_SIZE_INTERNAL   384  /* Not used (kept for compatibility) */
 #define RADIO_PACKET_DATA_SIZE_EXTERNAL   384  /* Always used */
-#define ETHERNET_PACKET_DATA_SIZE_INTERNAL 512 /* Not used (kept for compatibility) */
+#define ETHERNET_PACKET_DATA_SIZE_INTERNAL 1600 /* Not used (kept for compatibility) */
 #define ETHERNET_PACKET_DATA_SIZE_EXTERNAL 1600 /* Always used - full MTU */
 
 /* Exported types ------------------------------------------------------------*/

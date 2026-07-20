@@ -20,7 +20,15 @@ extern UART_HandleTypeDef huart2;
 int _write(int file, char *ptr, int len)
 {
     if (file == STDOUT_FILENO || file == STDERR_FILENO) {
-        HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
+        /* If inside ISR or interrupts are disabled, avoid HAL functions that rely on SysTick */
+        if (__get_IPSR() != 0 || __get_PRIMASK() != 0) {
+            for (int i = 0; i < len; i++) {
+                while ((USART2->ISR & UART_FLAG_TXE) == 0) {}
+                USART2->TDR = ptr[i];
+            }
+        } else {
+            HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
+        }
         return len;
     }
     errno = EBADF;

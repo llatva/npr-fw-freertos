@@ -79,7 +79,7 @@ void vEthernetTask(void *argument)
     uint16_t rx_size;
     uint16_t ethertype;
     HAL_StatusTypeDef status;
-    EthernetPacket_t eth_packet;
+    static EthernetPacket_t eth_packet;
     uint8_t retry_count;
     
     printf("Ethernet task started\r\n");
@@ -501,8 +501,8 @@ static void SegmentAndPush(const uint8_t *data_unsegmented, int total_size, uint
     int segment_size;
     int size_to_send;
     int size_sent = 0;
-    uint8_t data_wo_FEC[300];
-    RadioRxPacket_t radio_pkt;
+    static uint8_t data_wo_FEC[300];
+    static RadioRxPacket_t radio_pkt;
     int size_w_FEC;
     int size_wo_FEC;
     

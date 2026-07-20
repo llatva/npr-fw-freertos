@@ -131,7 +131,7 @@ This configuration provides the best balance of performance and reliability.
 ### Toolchain
 - **Compiler**: arm-none-eabi-gcc 13.2.1
 - **Build System**: GNU Make
-- **RTOS**: FreeRTOS 11.1.0 LTS
+- **RTOS**: FreeRTOS 11.3.0 LTS
 - **HAL**: STM32CubeL4 v1.18.0
 
 ### Build Commands
@@ -389,7 +389,7 @@ Middleware/          - FreeRTOS kernel (v11.1.0 LTS)
 This project is licensed under GPLv3.
 
 Original NPR-70 firmware: Copyright (c) 2017-2020 Guillaume F. F4HDK  
-FreeRTOS port: Copyright (c) 2025 Lasse OH3HZB
+FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 
 ## References
 
@@ -532,3 +532,9 @@ FreeRTOS port: Copyright (c) 2025 Lasse OH3HZB
 
 **See also**: [ARCHITECTURE.md](ARCHITECTURE.md) for detailed technical design documentation
 
+
+---
+
+## 🛠️ Stability Updates 
+We conducted a deep security execution review (`REVIEW.md`). The firmware correctly patches the following hardware/memory optimizations: internally resizing packets avoiding Ethernet packet 1500-byte truncations; enforcing the Memory Map alias rules ensuring that `_estack` doesn't bleed into `SRAM2`; and creating ISR deadlock-proof `syscalls` handlers.
+Enjoy a safer Boot sequence!

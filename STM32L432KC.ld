@@ -27,7 +27,7 @@ ENTRY(Reset_Handler)
 _estack = ORIGIN(SRAM1) + LENGTH(SRAM1);  /* End of SRAM1 */
 
 /* FreeRTOS heap size - defined here for linker awareness */
-_Min_Heap_Size = 0x3000;  /* 12KB for FreeRTOS heap_4 allocator (carefully tuned after SRAM2 optimization) */
+_Min_Heap_Size = 0x0000;  /* 12KB for FreeRTOS heap_4 allocator (carefully tuned after SRAM2 optimization) */
 _Min_Stack_Size = 0x600;  /* 1.5KB for main stack (MSP) (reduced from 2KB) */
 
 /* Specify the memory areas */
@@ -35,7 +35,7 @@ MEMORY
 {
   FLASH      (rx)  : ORIGIN = 0x08000000, LENGTH = 254K   /* Application flash */
   CONFIG     (r)   : ORIGIN = 0x0803F800, LENGTH = 2K     /* Persistent config storage */
-  SRAM1      (rwx) : ORIGIN = 0x20000000, LENGTH = 64K    /* Main SRAM */
+  SRAM1      (rwx) : ORIGIN = 0x20000000, LENGTH = 48K    /* Main SRAM */
   SRAM2      (rwx) : ORIGIN = 0x10000000, LENGTH = 16K    /* SRAM2 (optional for DMA) */
 }
 
@@ -148,15 +148,6 @@ SECTIONS
     . = ALIGN(8);
   } >SRAM1
 
-  /* FreeRTOS heap area - this is where pvPortMalloc() allocates from */
-  .freertos_heap (NOLOAD):
-  {
-    . = ALIGN(8);
-    __freertos_heap_start = .;
-    . = . + _Min_Heap_Size;
-    __freertos_heap_end = .;
-    . = ALIGN(8);
-  } >SRAM1
 
   /* Config storage section (read-only at runtime, written by flash driver) */
   .config_storage :

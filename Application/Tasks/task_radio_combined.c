@@ -366,7 +366,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
  */
 static void ProcessIPv4Packet(uint8_t client_ID, uint8_t *data, uint16_t size)
 {
-    EthernetPacket_t eth_packet;
+    static EthernetPacket_t eth_packet;
     
     /* Validate size against active buffer configuration */
     uint16_t max_size = GetActiveEthernetPacketDataSize();
