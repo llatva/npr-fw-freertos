@@ -1,7 +1,7 @@
 #!/bin/bash
 ###############################################################################
 # NPR-70 FreeRTOS Port - Dependency Download Script
-# Downloads FreeRTOS kernel and STM32 HAL drivers
+# Downloads FreeRTOS kernel, STM32 HAL drivers, and CMSIS
 ###############################################################################
 
 set -e  # Exit on error
@@ -25,11 +25,13 @@ cd "$SCRIPT_DIR"
 # Download FreeRTOS Kernel LTS 11.1.0
 ###############################################################################
 
-echo -e "${YELLOW}[1/2] Downloading FreeRTOS Kernel LTS 11.1.0...${NC}"
+echo -e "${YELLOW}[1/3] Downloading FreeRTOS Kernel LTS...${NC}"
 
-if [ -d "Middleware/FreeRTOS" ]; then
+if [ -f "Middleware/FreeRTOS/tasks.c" ]; then
     echo -e "${YELLOW}FreeRTOS already exists. Skipping download.${NC}"
 else
+    # Clean up empty dir just in case
+    rm -rf Middleware/FreeRTOS
     mkdir -p Middleware
     cd Middleware
     
@@ -54,33 +56,58 @@ fi
 echo ""
 
 ###############################################################################
-# Download STM32CubeL4 HAL Drivers
+# Download STM32L4 HAL Drivers
 ###############################################################################
 
-echo -e "${YELLOW}[2/2] Downloading STM32CubeL4 HAL Drivers...${NC}"
+echo -e "${YELLOW}[2/3] Downloading STM32L4 HAL Drivers...${NC}"
 
-if [ -d "Drivers/STM32L4xx_HAL_Driver" ] && [ -d "Drivers/CMSIS" ]; then
+if [ -f "Drivers/STM32L4xx_HAL_Driver/Inc/stm32l4xx_hal.h" ]; then
     echo -e "${YELLOW}STM32 HAL already exists. Skipping download.${NC}"
 else
+    # Clean up
+    rm -rf Drivers/STM32L4xx_HAL_Driver
     mkdir -p Drivers
     cd Drivers
     
-    echo "Cloning STM32CubeL4 repository (this may take a few minutes)..."
+    echo "Cloning STM32L4xx HAL Driver repository..."
     git clone --depth 1 \
-        https://github.com/STMicroelectronics/STM32CubeL4.git temp_stm32cube
+        https://github.com/STMicroelectronics/stm32l4xx_hal_driver.git STM32L4xx_HAL_Driver
     
-    echo "Extracting HAL drivers..."
-    cp -r temp_stm32cube/Drivers/STM32L4xx_HAL_Driver .
-    
-    echo "Extracting CMSIS files..."
-    cp -r temp_stm32cube/Drivers/CMSIS .
-    
-    echo "Cleaning up temporary files..."
-    rm -rf temp_stm32cube
-    
-    cd ..
+    cd STM32L4xx_HAL_Driver
+    rm -rf .git .github
+    cd ../..
     
     echo -e "${GREEN}✓ STM32 HAL drivers downloaded successfully${NC}"
+fi
+
+echo ""
+
+###############################################################################
+# Download CMSIS
+###############################################################################
+
+echo -e "${YELLOW}[3/3] Downloading CMSIS Headers...${NC}"
+
+if [ -f "Drivers/CMSIS/Include/core_cm4.h" ] && [ -f "Drivers/CMSIS/Device/ST/STM32L4xx/Include/stm32l432xx.h" ]; then
+    echo -e "${YELLOW}CMSIS headers already exist. Skipping download.${NC}"
+else
+    mkdir -p Drivers/CMSIS/Include
+    mkdir -p Drivers/CMSIS/Device/ST/STM32L4xx/Include
+    
+    echo "Cloning CMSIS Core repository..."
+    git clone --depth 1 https://github.com/STMicroelectronics/cmsis_core.git temp_cmsis_core
+    echo "Copying CMSIS Core headers..."
+    cp -r temp_cmsis_core/CMSIS/Core/Include/* Drivers/CMSIS/Include/
+    
+    echo "Cloning CMSIS Device L4 repository..."
+    git clone --depth 1 https://github.com/STMicroelectronics/cmsis_device_l4.git temp_cmsis_device
+    echo "Copying CMSIS Device L4 headers..."
+    cp -r temp_cmsis_device/Include/* Drivers/CMSIS/Device/ST/STM32L4xx/Include/
+    
+    echo "Cleaning up temporary CMSIS files..."
+    rm -rf temp_cmsis_core temp_cmsis_device
+    
+    echo -e "${GREEN}✓ CMSIS headers downloaded successfully${NC}"
 fi
 
 echo ""
@@ -94,29 +121,29 @@ echo ""
 
 ERRORS=0
 
-# Check FreeRTOS
-if [ -f "Middleware/FreeRTOS/Source/tasks.c" ]; then
+# Check FreeRTOS (FreeRTOS-Kernel repo has files at root, not in Source/)
+if [ -f "Middleware/FreeRTOS/tasks.c" ]; then
     echo -e "${GREEN}✓${NC} FreeRTOS kernel: tasks.c found"
 else
     echo -e "${RED}✗${NC} FreeRTOS kernel: tasks.c NOT FOUND"
     ERRORS=$((ERRORS + 1))
 fi
 
-if [ -f "Middleware/FreeRTOS/Source/queue.c" ]; then
+if [ -f "Middleware/FreeRTOS/queue.c" ]; then
     echo -e "${GREEN}✓${NC} FreeRTOS kernel: queue.c found"
 else
     echo -e "${RED}✗${NC} FreeRTOS kernel: queue.c NOT FOUND"
     ERRORS=$((ERRORS + 1))
 fi
 
-if [ -d "Middleware/FreeRTOS/Source/portable/GCC/ARM_CM4F" ]; then
+if [ -d "Middleware/FreeRTOS/portable/GCC/ARM_CM4F" ]; then
     echo -e "${GREEN}✓${NC} FreeRTOS port: ARM_CM4F found"
 else
     echo -e "${RED}✗${NC} FreeRTOS port: ARM_CM4F NOT FOUND"
     ERRORS=$((ERRORS + 1))
 fi
 
-if [ -f "Middleware/FreeRTOS/Source/portable/MemMang/heap_4.c" ]; then
+if [ -f "Middleware/FreeRTOS/portable/MemMang/heap_4.c" ]; then
     echo -e "${GREEN}✓${NC} FreeRTOS heap: heap_4.c found"
 else
     echo -e "${RED}✗${NC} FreeRTOS heap: heap_4.c NOT FOUND"
@@ -168,22 +195,10 @@ if [ $ERRORS -eq 0 ]; then
     echo "  Drivers/STM32L4xx_HAL_Driver/ - STM32 HAL drivers"
     echo "  Drivers/CMSIS/             - CMSIS headers"
     echo ""
-    echo "Next steps:"
-    echo "  1. Review Core/Inc/FreeRTOSConfig.h"
-    echo "  2. Review Core/Inc/main.h"
-    echo "  3. Create linker script (STM32L432KC.ld)"
-    echo "  4. Implement Core/Src/main.c"
-    echo "  5. Create Makefile or CMakeLists.txt"
-    echo ""
-    echo "See IMPLEMENTATION_PLAN.md for detailed next steps."
 else
     echo -e "${RED}======================================================================"
     echo -e "ERROR: Download verification failed with $ERRORS errors"
     echo -e "======================================================================${NC}"
-    echo ""
-    echo "Please check your internet connection and try again."
-    echo "If the problem persists, you may need to download manually from:"
-    echo "  - FreeRTOS: https://github.com/FreeRTOS/FreeRTOS-Kernel"
-    echo "  - STM32CubeL4: https://github.com/STMicroelectronics/STM32CubeL4"
     exit 1
 fi
+
