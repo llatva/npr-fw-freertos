@@ -78,7 +78,7 @@ FPU = -mfpu=fpv4-sp-d16
 FLOAT-ABI = -mfloat-abi=hard
 MCU = $(CPU) -mthumb $(FPU) $(FLOAT-ABI)
 
-C_DEFS = -DUSE_HAL_DRIVER -DSTM32L432xx -DARM_MATH_CM4 -D__FPU_PRESENT=1
+C_DEFS = -DUSE_HAL_DRIVER -DSTM32L432xx -DARM_MATH_CM4
 
 C_INCLUDES = -ICore/Inc
 C_INCLUDES += -IApplication/Common
