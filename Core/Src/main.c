@@ -355,7 +355,7 @@ int main(void)
     printf("FATAL: Failed to create TDMA task!\r\n");
     Error_Handler();
   }
-  if (xTaskCreate(vSignalingTask, "Signaling", 224, NULL, PRIORITY_SIGNALING, &xSignalingTask) != pdPASS) {
+  if (xTaskCreate(vSignalingTask, "Signaling", 320, NULL, PRIORITY_SIGNALING, &xSignalingTask) != pdPASS) {
     printf("FATAL: Failed to create Signaling task!\r\n");
     Error_Handler();
   }

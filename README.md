@@ -599,6 +599,10 @@ FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 We conducted a deep security execution review (`REVIEW.md`). The firmware correctly patches the following hardware/memory optimizations: internally resizing packets avoiding Ethernet packet 1500-byte truncations; enforcing the Memory Map alias rules ensuring that `_estack` doesn't bleed into `SRAM2`; and creating ISR deadlock-proof `syscalls` handlers.
 Enjoy a safer Boot sequence!
 
+### 2026-12-05: v1.11.1 - Signaling in one task
+- Received signaling frames are queued by the radio task and processed by the signaling task (queue of 3, sleeps until a frame arrives or the periodic call is due). All signaling frames are now built in one task, as in the original single-context firmware; the signaling mutex is gone and the task stack is 320 words
+- A full queue drops the frame (counted in `sig_rx_dropped`); CONNECT/WHOIS are repeated by the peers
+
 ### 2026-12-05: v1.11.0 - Robustness (REVIEW-OPUS.md work-order item 5)
 - **Watchdog**: the IWDG (4 s) is fed only while the Radio, TDMA and Ethernet tasks check in (armed by their first check-in, 2 s limit). A hung task now resets the unit instead of being ignored; a message names the stalled task. Signaling is not monitored (its period is longer than the IWDG timeout)
 - **Clock**: LSE is started at boot and the MSI is locked to it (MSI PLL mode) for crystal-accurate TDMA/TIM2 timing. Without a 32.768 kHz crystal the unit continues on the free-running MSI (about +-1 %) after a 1.5 s wait and says so in the boot banner. Check the crystal on your board

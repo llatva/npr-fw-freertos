@@ -199,9 +199,10 @@ temperature check/recalibration. It checks in with the watchdog.
 
 **Purpose**: Network signaling protocol for client registration and keep-alive.
 
-**Stack Size**: 128 words (512 bytes)
+**Stack Size**: 320 words
 
-**Responsibilities**:
+**Responsibilities** (v1.11.1: single context):
+- The radio task only *queues* received signaling frames (`Signaling_ProcessRxFrame`, 3-slot queue of 368-byte items, dropped when full; peers retry). This task is the only place that parses them and builds ACK/NACK/WHOIS/CONNECT frames, together with the periodic call, so no TX scratch buffer is shared between tasks
 - Process signaling frames from radio (protocol 0x1E)
 - Handle client registration requests
 - Maintain client connection state

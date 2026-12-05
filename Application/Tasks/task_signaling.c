@@ -29,6 +29,8 @@
 
 /* Private defines -----------------------------------------------------------*/
 #define SIGNALING_PERIOD_MS         (CONF_signaling_period * 2000)  // 2x config period in ms
+#define SIG_RX_BUF_SIZE             360     /* data_RX in task_radio_combined.c */
+#define SIG_MAX_TLV_READ            40      /* longest fixed-layout TLV decode (connection ACK) */
 #define MAX_SIGNALING_FRAME_SIZE    (260)
 #define MAX_RFRAME_SIZE             (380)
 #define MAX_FEC_ENCODED_SIZE        (400)  /* FEC encoding overhead ~4/3, plus padding */
@@ -45,7 +47,16 @@
 
 /* Private variables ---------------------------------------------------------*/
 static SignalingStats_t stats = {0};
-static SemaphoreHandle_t sig_mutex = NULL;     /* serialises TX frame building (signaling task vs radio task) */
+/* Received signaling frames are queued by the radio task and handled here, so every signaling
+ * frame (periodic, ACK/NACK, WHOIS...) is built in this one task, as in the original's single context */
+typedef struct {
+    int32_t  TA;
+    uint16_t size;
+    uint8_t  data[SIG_RX_BUF_SIZE];
+} SigRxItem_t;
+#define SIG_RX_QUEUE_DEPTH  3
+static QueueHandle_t sig_rx_queue = NULL;
+static volatile uint32_t sig_rx_dropped = 0;
 
 // Signaling frame buffers
 static uint8_t rframe_TX[MAX_RFRAME_SIZE];
@@ -116,8 +127,8 @@ static void IP_int2char(uint32_t ip, uint8_t *ip_bytes) {
  * @brief Initialize Signaling Task
  */
 int SignalingTask_Init(void) {
-    sig_mutex = xSemaphoreCreateMutex();
-    if (sig_mutex == NULL) {
+    sig_rx_queue = xQueueCreate(SIG_RX_QUEUE_DEPTH, sizeof(SigRxItem_t));
+    if (sig_rx_queue == NULL) {
         return -1;
     }
 
@@ -137,19 +148,33 @@ int SignalingTask_Init(void) {
  * @brief Signaling Task main function
  */
 void vSignalingTask(void *argument) {
-    TickType_t xLastWakeTime;
+    static SigRxItem_t item;
+    TickType_t next_periodic;
+    (void)argument;
     
-    xLastWakeTime = xTaskGetTickCount();
+    next_periodic = xTaskGetTickCount() + pdMS_TO_TICKS(SIGNALING_PERIOD_MS);
     
     printf("[Signaling] Task started\r\n");
     
     for (;;) {
-        /* CONF_signaling_period is (re)set by the radio configuration, so read it every cycle */
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(SIGNALING_PERIOD_MS));
+        /* Sleep until a frame arrives or the periodic call is due */
+        TickType_t now = xTaskGetTickCount();
+        TickType_t wait = ((int32_t)(next_periodic - now) > 0) ? (next_periodic - now) : 0;
         
-        if (sig_mutex != NULL && xSemaphoreTake(sig_mutex, portMAX_DELAY) == pdTRUE) {
-            Signaling_PeriodicCall();
-            xSemaphoreGive(sig_mutex);
+        if (xQueueReceive(sig_rx_queue, &item, wait) == pdTRUE) {
+            Signaling_FrameExploitation(item.data, item.size, item.TA);
+            taskENTER_CRITICAL();
+            stats.frames_processed++;
+            taskEXIT_CRITICAL();
+            continue;
+        }
+        
+        Signaling_PeriodicCall();
+        
+        /* CONF_signaling_period is (re)set by the radio configuration, so read it every cycle */
+        next_periodic += pdMS_TO_TICKS(SIGNALING_PERIOD_MS);
+        if ((int32_t)(next_periodic - xTaskGetTickCount()) <= 0) {   /* fell behind: resync */
+            next_periodic = xTaskGetTickCount() + pdMS_TO_TICKS(SIGNALING_PERIOD_MS);
         }
     }
 }
@@ -166,17 +191,25 @@ void SignalingTask_GetStats(SignalingStats_t *pstats) {
 }
 
 /**
- * @brief Process received signaling frame (called from Radio Processing Task)
+ * @brief Queue a received signaling frame for the signaling task (called from the radio task)
+ * @note  Copies the frame; if the queue is full the frame is dropped (the peer retries:
+ *        CONNECT requests and WHOIS are repeated periodically).
  */
 void Signaling_ProcessRxFrame(uint8_t *unFECdata, int unFECsize, int TA_input) {
-    if (sig_mutex != NULL && xSemaphoreTake(sig_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        Signaling_FrameExploitation(unFECdata, unFECsize, TA_input);
-        xSemaphoreGive(sig_mutex);
+    static SigRxItem_t item;      /* only the radio task calls this */
+
+    if (sig_rx_queue == NULL || unFECsize <= 0 || unFECsize > SIG_RX_BUF_SIZE) {
+        return;
     }
-    
-    taskENTER_CRITICAL();
-    stats.frames_processed++;
-    taskEXIT_CRITICAL();
+    memcpy(item.data, unFECdata, (size_t)unFECsize);
+    if (unFECsize < SIG_RX_BUF_SIZE) {                       /* decoders may look past the end */
+        memset(item.data + unFECsize, 0, (size_t)(SIG_RX_BUF_SIZE - unFECsize));
+    }
+    item.size = (uint16_t)unFECsize;
+    item.TA = TA_input;
+    if (xQueueSend(sig_rx_queue, &item, 0) != pdTRUE) {
+        sig_rx_dropped++;
+    }
 }
 
 /**
@@ -208,9 +241,6 @@ void Signaling_TriggerDisconnect(void) {
 /**
  * @brief Exploit received signaling frame
  */
-#define SIG_RX_BUF_SIZE     360     /* data_RX in task_radio_combined.c */
-#define SIG_MAX_TLV_READ    40      /* longest fixed-layout TLV decode (connection ACK) */
-
 static void Signaling_FrameExploitation(uint8_t *unFECdata, int unFECsize, int TA_input) {
     int data_pos = 2;
     uint8_t field_type;

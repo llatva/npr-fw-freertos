@@ -11,7 +11,7 @@
 /* Semantic version components: major.minor.subminor */
 #define FW_VERSION_MAJOR      1
 #define FW_VERSION_MINOR    11
-#define FW_VERSION_SUBMINOR 0
+#define FW_VERSION_SUBMINOR 1
 
 #define FW_VER_STR2(x) #x
 #define FW_VER_STR(x) FW_VER_STR2(x)
