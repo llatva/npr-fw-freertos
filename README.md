@@ -599,6 +599,18 @@ FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 We conducted a deep security execution review (`REVIEW.md`). The firmware correctly patches the following hardware/memory optimizations: internally resizing packets avoiding Ethernet packet 1500-byte truncations; enforcing the Memory Map alias rules ensuring that `_estack` doesn't bleed into `SRAM2`; and creating ISR deadlock-proof `syscalls` handlers.
 Enjoy a safer Boot sequence!
 
+### 2026-12-05: v1.11.0 - Robustness (REVIEW-OPUS.md work-order item 5)
+- **Watchdog**: the IWDG (4 s) is fed only while the Radio, TDMA and Ethernet tasks check in (armed by their first check-in, 2 s limit). A hung task now resets the unit instead of being ignored; a message names the stalled task. Signaling is not monitored (its period is longer than the IWDG timeout)
+- **Clock**: LSE is started at boot and the MSI is locked to it (MSI PLL mode) for crystal-accurate TDMA/TIM2 timing. Without a 32.768 kHz crystal the unit continues on the free-running MSI (about +-1 %) after a 1.5 s wait and says so in the boot banner. Check the crystal on your board
+- **Serial CLI**: interrupt-driven receive with a 256-byte ring buffer (no more lost characters at 921600 baud, the task sleeps instead of polling)
+- **SNMP**: one datagram read per call, oversize datagrams are consumed (the socket can no longer fill up and block SNMP); the BER parser is bounds-checked (lengths, copies, SET value sizes, response space)
+- **DHCP/ARP**: DHCP polled every 100 ms and drains up to 4 datagrams (was 1 per second); option parsing fixed (payload vs. header size) and bounds-checked
+- **FDD up master**: raw radio frames are forwarded over UDP (socket 4, 6718 -> `master_down_IP`:6716) as in the original
+- Signaling: RSSI/BER statistics use the filtered `G_*` values only; the client sends the RSSI byte; TLV parser checks frame bounds
+- Temperature variable is `int16_t` (negative temperatures)
+- Cleanup: unused code/warnings removed (build is warning-free), `main.h` and `npr_types.h` tidied, banner/comments updated (FreeRTOS 11.3.0)
+- Still open: external-SRAM TX spill, 2 m band, hardware validation of everything since v1.9.0
+
 ### 2026-12-05: v1.10.0 - Ethernet bridging and config/identity (REVIEW-OPUS.md work-order items 3 and 4)
 - **Ethernet task = port of `Eth_IPv4.cpp`**: MACRAW frames are read one at a time (2-byte W5500 length prefix honoured, read pointer always advanced by the exact frame length, oversize/corrupt frames dropped without desync); up to 8 frames per 1 ms loop. ARP/IPv4 are parsed at the right frame offsets (the old code was off by 2, so neither ARP proxy nor IPv4→radio ever matched)
 - **`IPv4_to_radio` / `IPv4_from_radio` ported**: radio→LAN packets get a real Ethernet header (source MAC, ethertype, MAC from the ARP/DHCP table), are held for one ARP round trip on a miss and released by the ARP reply, are routed to the LAN/default gateway, or forwarded to another radio client (master); length fields are validated before use

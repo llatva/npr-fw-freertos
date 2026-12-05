@@ -44,7 +44,9 @@ extern "C" {
  * Use this for large static buffers in tasks to free up SRAM1.
  * Example: static uint8_t buffer[1024] PLACE_IN_SRAM2;
  */
+#ifndef PLACE_IN_SRAM2
 #define PLACE_IN_SRAM2 __attribute__((section(".sram2")))
+#endif
 
 /* Exported types ------------------------------------------------------------*/
 
@@ -74,8 +76,8 @@ extern "C" {
 #define SI4463_INT_PORT             GPIOA
 #define SI4463_INT_EXTI_IRQn        EXTI3_IRQn
 
-/* SPI2 - W5500 Ethernet & External SRAM */
-#define W5500_SPI                   SPI2
+/* SPI3 - W5500 Ethernet & External SRAM (shared bus) */
+#define W5500_SPI                   SPI3
 #define W5500_SPI_SCK_PIN           GPIO_PIN_3
 #define W5500_SPI_SCK_PORT          GPIOB
 #define W5500_SPI_MISO_PIN          GPIO_PIN_4
@@ -88,7 +90,7 @@ extern "C" {
 #define W5500_INT_PORT              GPIOA
 #define W5500_INT_EXTI_IRQn         EXTI9_5_IRQn
 
-/* External SRAM (shares SPI2 with W5500) */
+/* External SRAM (shares SPI3 with W5500) */
 #define EXT_SRAM_CS_PIN             GPIO_PIN_0
 #define EXT_SRAM_CS_PORT            GPIOB
 
@@ -128,21 +130,6 @@ extern "C" {
 
 /* Exported constants --------------------------------------------------------*/
 
-/* Queue sizes */
-#define QUEUE_RADIO_TO_ETH_SIZE     6   /* Radio RX to Ethernet TX */
-#define QUEUE_ETH_TO_RADIO_SIZE     6   /* Ethernet RX to Radio TX */
-#define QUEUE_RADIO_ISR_SIZE        4   /* ISR to Radio task */
-#define QUEUE_W5500_ISR_SIZE        4   /* W5500 interrupt events */
-
-/* Maximum packet sizes */
-#define MAX_RADIO_PACKET_SIZE       400
-#define MAX_ETH_PACKET_SIZE         1518
-#define RADIO_RX_FIFO_SIZE          0x2000  /* 8KB */
-#define RADIO_TX_BUFFER_SIZE        128
-
-/* External SRAM */
-#define RADIO_ADDR_TABLE_SIZE       4
-
 /* Exported macro ------------------------------------------------------------*/
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 
@@ -152,23 +139,15 @@ extern "C" {
 
 /* Exported variables --------------------------------------------------------*/
 extern EventGroupHandle_t xSystemEvents;
-extern SemaphoreHandle_t xSPI1_Mutex;  /* SI4463 */
-extern SemaphoreHandle_t xSPI2_Mutex;  /* W5500 + ext SRAM */
-extern SemaphoreHandle_t xPrintf_Mutex;
 
 /* Global timer handles */
 extern TIM_HandleTypeDef htim2;  /* TDMA microsecond timer */
-extern TIM_HandleTypeDef htim3;  /* Runtime stats timer */
 
 /* SPI handles */
 extern SPI_HandleTypeDef hspi1;  /* SI4463 */
-extern SPI_HandleTypeDef hspi2;  /* W5500 + SRAM */
 
 /* UART handle */
 extern UART_HandleTypeDef huart2;
-
-/* ADC handle */
-extern ADC_HandleTypeDef hadc1;
 
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
@@ -177,7 +156,7 @@ void Error_Handler(void);
 /* void SystemClock_Config(void); */
 /* void MX_GPIO_Init(void); */
 /* void MX_SPI1_Init(void); */
-/* void MX_SPI2_Init(void); */
+/* void MX_SPI3_Init(void); */
 /* void MX_USART2_UART_Init(void); */
 /* void MX_TIM2_Init(void); */
 
@@ -186,11 +165,6 @@ void vConfigureTimerForRunTimeStats(void);
 uint32_t ulGetRunTimeCounterValue(void);
 
 /* Utility functions */
-uint32_t HAL_GetUsTick(void);  /* Microsecond tick for TDMA timing */
-void delay_us(uint32_t us);
-
-/* Thread-safe printf */
-int safe_printf(const char *format, ...);
 
 #ifdef __cplusplus
 }

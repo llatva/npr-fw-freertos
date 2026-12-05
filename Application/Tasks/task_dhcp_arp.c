@@ -61,7 +61,7 @@ static int CompareMAC(uint8_t *MAC1, uint8_t *MAC2);
 static void DHCPRelease(uint8_t *client_MAC);
 static int LookforFreeLANIP(uint8_t *client_MAC, uint8_t *requested_IP, 
                             uint8_t *proposed_IP, int req_type);
-static void DHCPServer(void);
+static int DHCPServer(void);
 static void ARPProxy(const uint8_t *frame);
 static void ARPClientAnswerTreatment(const uint8_t *frame);
 static void DHCPARPPeriodicFreeTable(void);
@@ -122,7 +122,7 @@ int DHCPARPTask_Init(W5500_Context_t *w5500_ctx) {
  */
 void vDHCPARPTask(void *argument) {
     TickType_t xLastWakeTime;
-    const TickType_t xPeriod = pdMS_TO_TICKS(1000);  // 1 second period
+    const TickType_t xPeriod = pdMS_TO_TICKS(100);   // 100 ms poll (was 1 s)
     uint32_t periodic_counter = 0;
     
     xLastWakeTime = xTaskGetTickCount();
@@ -133,14 +133,14 @@ void vDHCPARPTask(void *argument) {
         // Wait for next period
         vTaskDelayUntil(&xLastWakeTime, xPeriod);
         
-        // Run DHCP server if enabled
+        // Run DHCP server if enabled: drain the socket (bounded), a DORA exchange needs 2 round trips
         if (LAN_conf_applied.DHCP_server_active) {
-            DHCPServer();
+            for (int n = 0; n < 4 && DHCPServer(); n++) { }
         }
         
         // Periodic table maintenance every 10 seconds
         periodic_counter++;
-        if (periodic_counter >= 10) {
+        if (periodic_counter >= 100) {
             periodic_counter = 0;
             DHCPARPPeriodicFreeTable();
         }
@@ -441,7 +441,7 @@ static int LookforFreeLANIP(uint8_t *client_MAC, uint8_t *requested_IP,
 /**
  * @brief DHCP server main function
  */
-static void DHCPServer(void) {
+static int DHCPServer(void) {
     /* Move large buffers to SRAM2 to save main SRAM1 space (1000 bytes saved) */
     static uint8_t RX_data[600] PLACE_IN_SRAM2;
     static uint8_t DHCP_answer[400] PLACE_IN_SRAM2;
@@ -462,9 +462,10 @@ static void DHCPServer(void) {
         // Read UDP packet (8-byte header + payload)
         uint32_t src_ip;
         uint16_t src_port;
-        size_UDP = W5500_ReadUDP(pw5500, DHCP_TASK_SOCKET, RX_data, sizeof(RX_data), &src_ip, &src_port);
+        size_UDP = (int)W5500_ReadUDP(pw5500, DHCP_TASK_SOCKET, RX_data, sizeof(RX_data), &src_ip, &src_port) + 8;
         
-        if (RX_data[8] == 1) {  // Valid DHCP request
+        /* BOOTP header (236) + cookie (4) + at least one option; shorter is not DHCP */
+        if (size_UDP >= 8 + 240 + 3 && RX_data[8] == 1) {  // Valid DHCP request
             // Extract client MAC address
             memcpy(client_MAC, RX_data + 36, 6);
             
@@ -479,8 +480,11 @@ static void DHCPServer(void) {
             uint8_t option_type, option_size;
             
             do {
+                if (option_pos + 2 > size_UDP) break;               /* options run past the datagram */
                 option_type = RX_data[option_pos];
                 option_size = RX_data[option_pos + 1];
+                if (option_type != 255 && option_pos + 2 + option_size > size_UDP) break;
+                if (option_type == 50 && option_size < 4) break;
                 
                 switch (option_type) {
                     case 53:  // DHCP Message Type
@@ -646,7 +650,9 @@ static void DHCPServer(void) {
                 taskEXIT_CRITICAL();
             }
         }
+        return 1;       /* a datagram was consumed */
     }
+    return 0;
 }
 
 /* ---- ARP (port of DHCP_ARP.cpp ARP_proxy / ARP_client_request / ARP_client_answer_treatment)

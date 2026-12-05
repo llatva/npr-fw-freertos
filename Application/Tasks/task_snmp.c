@@ -26,12 +26,18 @@
 #include <stdio.h>
 
 /* Private defines -----------------------------------------------------------*/
+/* Bounds-checked: a malformed request sets parse_err and copies nothing */
 #define COPY_SEGMENT(x) \
-{ \
+do { \
+    if ((seglen) < 0 || (int32_t)request_msg.index + (seglen) > (int32_t)request_msg.len || \
+        (int32_t)response_msg.index + (seglen) > MAX_SNMPMSG_LEN) { \
+        parse_err = 1; \
+        seglen = 0; \
+    } \
     request_msg.index += seglen; \
     memcpy(&response_msg.buffer[response_msg.index], &request_msg.buffer[x.start], seglen); \
     response_msg.index += seglen; \
-}
+} while (0)
 
 #define VALID_REQUEST(x) ((x == GET_REQUEST) || (x == GET_NEXT_REQUEST) || (x == SET_REQUEST))
 
@@ -70,12 +76,13 @@ static SNMPStats_t stats = {0};
 static MessageStruct_t request_msg;
 static MessageStruct_t response_msg;
 static uint8_t errorStatus, errorIndex;
+static uint8_t parse_err;   /* set by the bounds checks of the BER parser */
 
 /* External variables --------------------------------------------------------*/
 extern SemaphoreHandle_t xSPI3Mutex;
 
 /* External global variables - declared in app_common.h */
-extern volatile uint8_t G_temperature_SI4463;
+extern volatile int16_t G_temperature_SI4463;
 extern volatile uint8_t my_client_radio_connexion_state;
 extern uint8_t my_radio_client_ID;
 extern volatile int32_t TDMA_table_TA[RADIO_ADDR_TABLE_SIZE];
@@ -171,7 +178,7 @@ static void SNMPGetVar(void *ptr, uint8_t *len, const uint32_t var) {
  * @brief Get SI4463 temperature
  */
 static void SNMPGetTemp(void *ptr, uint8_t *len) {
-    SNMPGetVar(ptr, len, (uint32_t)G_temperature_SI4463);
+    SNMPGetVar(ptr, len, (uint32_t)(int32_t)G_temperature_SI4463);
 }
 
 /**
@@ -345,6 +352,9 @@ static int8_t SetEntry(uint8_t id, void *val, int32_t vlen, uint8_t dataType, in
     int8_t retStatus = OID_NOT_FOUND;
     int32_t j;
     
+    if (id >= maxData || vlen < 0) {
+        return INVALID_ENTRY_ID;
+    }
     if (snmpData[id].dataType != dataType) {
         errorStatus = BAD_VALUE;
         errorIndex = index;
@@ -356,6 +366,12 @@ static int8_t SetEntry(uint8_t id, void *val, int32_t vlen, uint8_t dataType, in
     case ASN_OBJECTID:
     {
         uint8_t *string = (uint8_t *)val;
+        if (vlen > MAX_STRING - 1) {                    /* keep the NUL terminator */
+            errorStatus = BAD_VALUE;
+            errorIndex = index;
+            return INVALID_DATA_TYPE;
+        }
+        memset(snmpData[id].u.octetstring, 0, MAX_STRING);
         for (j = 0; j < vlen; j++) {
             snmpData[id].u.octetstring[j] = string[j];
         }
@@ -369,6 +385,11 @@ static int8_t SetEntry(uint8_t id, void *val, int32_t vlen, uint8_t dataType, in
     case ASN_COUNTER:
     case ASN_GAUGE:
     {
+        if (vlen > 4) {
+            errorStatus = BAD_VALUE;
+            errorIndex = index;
+            return INVALID_DATA_TYPE;
+        }
         snmpData[id].u.intval = GetValue((uint8_t *)val, vlen);
         snmpData[id].dataLen = vlen;
         
@@ -436,8 +457,23 @@ static uint16_t ParseLength(const uint8_t *msg, uint16_t *len) {
  */
 static void ParseTLV(const uint8_t *msg, int32_t index, TLVStruct_t *tlv) {
     int32_t Llen = 0;
+    int32_t end = request_msg.len;
+    uint8_t lb;
     
     tlv->start = index;
+    tlv->len = 0;
+    
+    /* Every read must stay inside the received message (P3-1) */
+    if (index < 0 || index + 2 > end) {
+        goto bad;
+    }
+    lb = msg[index + 1];
+    if (lb & 0x80) {
+        uint8_t n = lb & 0x7f;
+        if (n == 0 || n > 2 || index + 2 + n > end) {   /* lengths up to 65535 only */
+            goto bad;
+        }
+    }
     Llen = ParseLength((const uint8_t *)&msg[index + 1], &tlv->len);
     tlv->vstart = index + Llen + 1;
     
@@ -452,6 +488,15 @@ static void ParseTLV(const uint8_t *msg, int32_t index, TLVStruct_t *tlv) {
         tlv->nstart = tlv->vstart + tlv->len;
         break;
     }
+    if ((int32_t)tlv->vstart + tlv->len > end) {            /* content must fit */
+        goto bad;
+    }
+    return;
+
+bad:
+    parse_err = 1;
+    tlv->start = tlv->vstart = tlv->nstart = (uint16_t)end;
+    tlv->len = 0;
 }
 
 /**
@@ -463,13 +508,21 @@ static int32_t ParseVarBind(int32_t reqType, int32_t index) {
     TLVStruct_t name, value;
     int32_t size = 0;
     
+    /* room for the longest response binding (OID + value) */
+    if (response_msg.index + 2 * (2 + MAX_OID) + 2 + MAX_STRING + 8 > MAX_SNMPMSG_LEN) {
+        parse_err = 1;
+        return -1;
+    }
     ParseTLV(request_msg.buffer, request_msg.index, &name);
+    if (parse_err) {
+        return -1;
+    }
     
     if (request_msg.buffer[name.start] != ASN_OBJECTID) {
         return -1;
     }
     
-    id = FindEntry(&request_msg.buffer[name.vstart], name.len);
+    id = FindEntry(&request_msg.buffer[name.vstart], (name.len > 255U) ? 255U : (uint8_t)name.len);
     
     if ((reqType == GET_REQUEST) || (reqType == SET_REQUEST)) {
         seglen = name.nstart - name.start;
@@ -572,7 +625,7 @@ static int32_t ParseSequenceOf(int32_t reqType) {
     respLoc = response_msg.index;
     COPY_SEGMENT(seqof);
     
-    while (request_msg.index < request_msg.len) {
+    while (request_msg.index < request_msg.len && !parse_err) {
         size += ParseSequence(reqType, index++);
     }
     
@@ -732,15 +785,17 @@ static void ProcessSNMPMessage(void) {
     uint16_t idx = 0;
     uint16_t recv_len;
     
-    /* Read UDP packet from W5500 - need to manually handle UDP header */
+    /* Read exactly one datagram. W5500_ReadUDP() always consumes the whole datagram, even an
+     * oversize one (P2-14), and returns [8-byte header][payload] in the buffer. */
     recv_len = W5500_GetRxSize(pw5500, W5500_SOCK_SNMP);
-    if (recv_len > 0 && recv_len <= MAX_SNMPMSG_LEN) {
-        /* Read the data including UDP header */
-        W5500_RecvData(pw5500, W5500_SOCK_SNMP, request_msg.buffer, recv_len);
+    if (recv_len < 8) {
+        return;
     }
-    
-    if (recv_len < 8 || recv_len > MAX_SNMPMSG_LEN) {
-        return;  /* Packet too small or too large */
+    recv_len = (uint16_t)(W5500_ReadUDP(pw5500, W5500_SOCK_SNMP, request_msg.buffer,
+                                        MAX_SNMPMSG_LEN, NULL, NULL) + 8U);
+    if (recv_len < 8 + 2) {
+        stats.parse_errors++;
+        return;
     }
     
     request_msg.len = recv_len;
@@ -766,12 +821,13 @@ static void ProcessSNMPMessage(void) {
     request_msg.index = 0;
     response_msg.index = 0;
     errorStatus = errorIndex = 0;
+    parse_err = 0;
     memset(response_msg.buffer, 0x00, MAX_SNMPMSG_LEN);
     
     /* Parse and process SNMP message */
     ret = ParseSNMP();
     
-    if (ret > -1) {
+    if (ret > -1 && !parse_err) {
         /* Send response */
         W5500_SendData(pw5500, W5500_SOCK_SNMP, response_msg.buffer, response_msg.index);
         stats.responses_sent++;

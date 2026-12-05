@@ -15,7 +15,9 @@
 #ifndef APP_COMMON_H
 #define APP_COMMON_H
 
+#ifndef PLACE_IN_SRAM2
 #define PLACE_IN_SRAM2 __attribute__((section(".sram2")))
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -149,8 +151,6 @@ extern uint32_t CONF_radio_IP_size_requested;
 extern uint8_t CONF_radio_static_IP_requested;
 
 /* Radio signal quality arrays */
-extern volatile uint16_t radio_addr_table_RSSI[RADIO_ADDR_TABLE_SIZE];
-extern volatile uint16_t radio_addr_table_BER[RADIO_ADDR_TABLE_SIZE];
 
 /* Global state variables */
 extern volatile uint8_t is_TDMA_master;
@@ -212,7 +212,7 @@ extern volatile uint8_t connect_rejection_reason;
 
 /* Temperature monitoring */
 extern volatile uint8_t G_need_temperature_check;
-extern volatile uint8_t G_temperature_SI4463;
+extern volatile int16_t G_temperature_SI4463;
 
 /* Configuration parameters */
 extern int CONF_signaling_period;           /* Signaling period in seconds */
@@ -226,8 +226,6 @@ extern uint8_t CONF_modem_MAC[6];           /* Modem MAC address (default NFPR:x
 extern uint8_t CONF_transmission_method;    /* Persisted for compatibility with the original config */
 
 /* Downlink signal quality */
-extern volatile uint8_t downlink_RSSI;
-extern volatile uint16_t downlink_BER;
 extern volatile uint16_t G_downlink_RSSI;
 extern volatile uint16_t G_downlink_BER;
 

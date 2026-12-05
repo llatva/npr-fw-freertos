@@ -208,6 +208,9 @@ void Signaling_TriggerDisconnect(void) {
 /**
  * @brief Exploit received signaling frame
  */
+#define SIG_RX_BUF_SIZE     360     /* data_RX in task_radio_combined.c */
+#define SIG_MAX_TLV_READ    40      /* longest fixed-layout TLV decode (connection ACK) */
+
 static void Signaling_FrameExploitation(uint8_t *unFECdata, int unFECsize, int TA_input) {
     int data_pos = 2;
     uint8_t field_type;
@@ -223,8 +226,16 @@ static void Signaling_FrameExploitation(uint8_t *unFECdata, int unFECsize, int T
     int16_t local_TA;
     
     do {
+        /* P3-3: a TLV must lie inside the received frame, and the fixed-layout decoders below
+         * read up to 40 bytes from its start, which must stay inside the 360-byte RX buffer */
+        if (data_pos + 2 > unFECsize || data_pos + SIG_MAX_TLV_READ > SIG_RX_BUF_SIZE) {
+            break;
+        }
         field_type = unFECdata[data_pos];
         field_length = unFECdata[data_pos + 1];
+        if (field_type != 0xFF && data_pos + 2 + field_length > unFECsize) {
+            break;
+        }
         
         switch (field_type) {
             case 0x01:  // WHOIS
@@ -328,8 +339,8 @@ static void Signaling_WhoisInterpret(uint8_t loc_ID, uint8_t *loc_callsign,
             CONF_radio_addr_table_callsign[loc_ID][15] = 0;
             CONF_radio_addr_table_IP_begin[loc_ID] = loc_IP_start;
             CONF_radio_addr_table_IP_size[loc_ID] = loc_IP_size;
-            radio_addr_table_RSSI[loc_ID] = RSSI_loc;
-            radio_addr_table_BER[loc_ID] = BER_loc;
+            G_radio_addr_table_RSSI[loc_ID] = RSSI_loc;
+            G_radio_addr_table_BER[loc_ID] = BER_loc;
             // TA handled by TDMA task
             taskEXIT_CRITICAL();
         }
@@ -723,11 +734,11 @@ static void Signaling_WhoisTX(void) {
         // Client entries
         for (i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
             if (CONF_radio_addr_table_status[i]) {
-                RSSI_loc = (radio_addr_table_RSSI[i] & 0xFF00) >> 8;
+                RSSI_loc = (G_radio_addr_table_RSSI[i] & 0xFF00) >> 8;
                 Signaling_SingleWhoisTX(i, CONF_radio_addr_table_callsign[i],
                                        CONF_radio_addr_table_IP_begin[i],
                                        CONF_radio_addr_table_IP_size[i],
-                                       RSSI_loc, radio_addr_table_BER[i],
+                                       RSSI_loc, G_radio_addr_table_BER[i],
                                        (int16_t)(TDMA_table_TA[i] / 10));
             }
         }
@@ -736,7 +747,7 @@ static void Signaling_WhoisTX(void) {
         Signaling_SingleWhoisTX(my_radio_client_ID, CONF_radio_my_callsign,
                                LAN_conf_applied.DHCP_range_start,
                                LAN_conf_applied.DHCP_range_size,
-                               downlink_RSSI, downlink_BER, 0);
+                               (uint8_t)(G_downlink_RSSI >> 8), G_downlink_BER, 0);   /* filtered RSSI as a byte */
         // Master entry
         Signaling_SingleWhoisTX(0x7F, CONF_radio_master_callsign,
                                LAN_conf_applied.LAN_modem_IP, 0, 0, 0, 0);

@@ -956,6 +956,14 @@ LDFLAGS += -Wl,--gc-sections -Wl,-Map=build/NPR70_FreeRTOS.map
 
 **File**: `Application/Radio/SI4463_config/SI4463_config_XX.h`
 
+### Robustness features (v1.11.0)
+
+- **Watchdog**: IWDG (~4 s, LSI). The watchdog task (1 s period) feeds it only if `Watchdog_CheckTasks()` is OK: Radio, TDMA and Ethernet call `Watchdog_TaskCheckin()` from their main loops (2 s limit, a task is judged only after its first check-in so the Si4463 bring-up cannot trip it). On a stall the feed stops and the unit resets after at most 4 s.
+- **Clock**: 80 MHz from MSI+PLL; LSE + MSI PLL mode trims the MSI to the 32.768 kHz crystal (`g_msi_pll_locked`, reported in the boot banner). TIM2 (1 MHz radio timebase) inherits that accuracy.
+- **Serial CLI**: USART2 RX via `HAL_UART_Receive_IT` into a 256-byte ring (IRQ priority 6), the CLI task waits on a task notification.
+- **SNMP/DHCP**: `W5500_ReadUDP()` consumes whole datagrams; SNMP parser validates every TLV against the received length; DHCP polled every 100 ms.
+- **FDD up master**: `Eth_FddUpSendRaw()` sends each raw frame from socket 4 to `CONF_master_down_IP`.
+
 ### Persistent configuration (v1.10.0)
 
 - Stored in flash pages 126 (main) and 127 (backup): 268-byte `FlashConfig_t` with magic/version/CRC32. The linker script ends the application region at `0x0803F000` and reserves both pages.

@@ -526,6 +526,7 @@ uint16_t W5500_ReadUDP(W5500_Context_t *ctx, uint8_t sock, uint8_t *data, uint16
 {
     uint16_t read_ptr;
     uint16_t payload_size;
+    uint16_t full_size;
     uint8_t header[8];
     uint8_t block = W5500_SOCKET_REG_BLOCK(sock);
     
@@ -549,22 +550,28 @@ uint16_t W5500_ReadUDP(W5500_Context_t *ctx, uint8_t sock, uint8_t *data, uint16
         *src_port = (header[4] << 8) | header[5];
     }
     
-    /* Extract payload size */
-    payload_size = (header[6] << 8) | header[7];
+    /* Extract payload size (what the datagram really carries) */
+    full_size = (header[6] << 8) | header[7];
+    payload_size = full_size;
     
-    /* Limit to buffer size */
-    if (payload_size > (len - 8)) {
+    /* Limit what is copied to the caller's buffer ... */
+    if (len < 8) {
+        payload_size = 0;
+    } else if (payload_size > (len - 8)) {
         payload_size = len - 8;
     }
     
     /* Read payload */
-    W5500_ReadData(ctx, read_ptr + 8, W5500_RX_BUFFER_BLOCK(sock), data + 8, payload_size);
+    if (payload_size > 0) {
+        W5500_ReadData(ctx, read_ptr + 8, W5500_RX_BUFFER_BLOCK(sock), data + 8, payload_size);
+    }
     
     /* Copy header to data buffer (for compatibility) */
     memcpy(data, header, 8);
     
-    /* Update read pointer */
-    read_ptr += (8 + payload_size);
+    /* ... but always consume the whole datagram, otherwise an oversize one is never
+     * removed from the socket buffer and the socket stays full forever */
+    read_ptr += (8 + full_size);
     W5500_WriteWord(ctx, W5500_Sn_RX_RD0, block, read_ptr);
     
     /* Issue RECV command */

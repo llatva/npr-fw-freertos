@@ -16,31 +16,6 @@ static TaskWatchdogEntry_t task_watchdog_table[MAX_MONITORED_TASKS];
 static uint8_t task_count = 0;
 static uint8_t iwdg_started = 0;  /* Flag to track if IWDG has been started */
 
-/* Private functions ---------------------------------------------------------*/
-
-/**
-  * @brief IWDG Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_IWDG_Init(void)
-{
-    /* IWDG Configuration:
-     * LSI clock: ~32 kHz
-     * Prescaler: 32 (gives ~1 ms per tick)
-     * Reload: 5000 (gives ~5 second timeout)
-     */
-    hiwdg.Instance = IWDG;
-    hiwdg.Init.Prescaler = IWDG_PRESCALER_32;
-    hiwdg.Init.Reload = 4095;  /* Maximum value for ~4 second timeout */
-    hiwdg.Init.Window = IWDG_WINDOW_DISABLE;
-    
-    if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
-    {
-        Error_Handler();
-    }
-}
-
 /* Public functions ----------------------------------------------------------*/
 
 /**
@@ -98,6 +73,7 @@ HAL_StatusTypeDef Watchdog_RegisterTask(TaskHandle_t task_handle,
     task_watchdog_table[task_count].last_checkin = xTaskGetTickCount();
     task_watchdog_table[task_count].timeout_ms = timeout_ms;
     task_watchdog_table[task_count].enabled = 1;
+    task_watchdog_table[task_count].armed = 0;       /* armed by the first check-in (boot grace) */
     task_count++;
     
     return HAL_OK;
@@ -113,6 +89,7 @@ void Watchdog_TaskCheckin(TaskHandle_t task_handle)
     for (uint8_t i = 0; i < task_count; i++) {
         if (task_watchdog_table[i].task_handle == task_handle) {
             task_watchdog_table[i].last_checkin = now;
+            task_watchdog_table[i].armed = 1;
             break;
         }
     }
@@ -127,7 +104,7 @@ HAL_StatusTypeDef Watchdog_CheckTasks(void)
     HAL_StatusTypeDef status = HAL_OK;
     
     for (uint8_t i = 0; i < task_count; i++) {
-        if (!task_watchdog_table[i].enabled) {
+        if (!task_watchdog_table[i].enabled || !task_watchdog_table[i].armed) {
             continue;
         }
         

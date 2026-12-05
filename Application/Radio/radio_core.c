@@ -1093,7 +1093,7 @@ void Radio_PeriodicTemperatureCheck(void)
         t = Radio_ReadTemperature();
     }
     if (t != 0xFFFF) {
-        G_temperature_SI4463 = (uint8_t)t;
+        G_temperature_SI4463 = (int16_t)t;
         if (previous_temperature == 300) { previous_temperature = t; }
         if ((t - previous_temperature) > 14 || (t - previous_temperature) < -14) {
             recal_requested = 1;

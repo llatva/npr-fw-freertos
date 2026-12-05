@@ -50,8 +50,6 @@ uint32_t CONF_radio_IP_size_requested = 16;
 uint8_t CONF_radio_static_IP_requested = 0;
 
 /* Radio signal quality arrays */
-volatile uint16_t radio_addr_table_RSSI[RADIO_ADDR_TABLE_SIZE] = {0};
-volatile uint16_t radio_addr_table_BER[RADIO_ADDR_TABLE_SIZE] = {0};
 
 /* Global state variables */
 volatile uint8_t is_TDMA_master = 0;
@@ -102,7 +100,7 @@ volatile uint8_t connect_rejection_reason = 0;
 
 /* Temperature monitoring */
 volatile uint8_t G_need_temperature_check = 0;
-volatile uint8_t G_temperature_SI4463 = 0;
+volatile int16_t G_temperature_SI4463 = 0;
 
 /* Configuration parameters */
 int CONF_signaling_period = 3;              /* Default 3 seconds */
@@ -116,8 +114,6 @@ uint8_t CONF_modem_MAC[6] = {0x4E, 0x46, 0x50, 0x52, 0x00, 0x01}; /* NFPR:xx:xx,
 uint8_t CONF_transmission_method = 0;
 
 /* Downlink signal quality */
-volatile uint8_t downlink_RSSI = 0;
-volatile uint16_t downlink_BER = 0;
 volatile uint16_t G_downlink_RSSI = 0;
 volatile uint16_t G_downlink_BER = 0;
 

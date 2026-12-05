@@ -45,6 +45,7 @@ typedef struct {
     uint32_t last_checkin;
     uint32_t timeout_ms;
     uint8_t enabled;
+    uint8_t armed;          /* set by the first check-in; unarmed tasks are not judged */
 } TaskWatchdogEntry_t;
 
 /* Exported variables --------------------------------------------------------*/

@@ -21,6 +21,7 @@
 #include "w5500_driver.h"
 #include "task_radio_combined.h"
 #include "task_dhcp_arp.h"
+#include "watchdog.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -61,6 +62,8 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size);
 static uint8_t lookfor_client_ID_from_IP(uint32_t ip_addr);
 static uint32_t IP_CharToInt(const uint8_t *ip_bytes);
 static HAL_StatusTypeDef ConfigureRawSocket(void);
+static HAL_StatusTypeDef ConfigureFddSocket(void);
+static void FddUpdateDestination(void);
 
 /**
  * @brief Initialize Ethernet task
@@ -95,8 +98,16 @@ void vEthernetTask(void *argument)
     if (ConfigureRawSocket() != HAL_OK) {
         printf("Ethernet task: WARNING RAW socket init failed\r\n");
     }
+    if (ConfigureFddSocket() != HAL_OK) {
+        printf("Ethernet task: WARNING FDD socket init failed\r\n");
+    }
+
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
 
     for (;;) {
+        Watchdog_TaskCheckin(self);
+        FddUpdateDestination();
+
         /* LAN -> radio / ARP: drain the MACRAW RX buffer, frame by frame */
         for (int n = 0; n < ETH_MAX_FRAMES_PER_LOOP; n++) {
             uint16_t flen = 0;
@@ -151,6 +162,57 @@ static HAL_StatusTypeDef ConfigureRawSocket(void)
     if (W5500_WriteByte(hw5500, W5500_Sn_CR, block, W5500_Sn_CR_OPEN) != HAL_OK) return HAL_ERROR;
 
     return HAL_OK;
+}
+
+/**
+ * @brief Socket 4: UDP 6718 -> master-down IP:6716 for raw frame forwarding (FDD up master)
+ * @note  As in the original: 2 KB TX buffer, no RX buffer; the destination follows
+ *        CONF_master_down_IP (FddUpdateDestination()).
+ */
+static uint32_t fdd_dest_ip_cached = 0xFFFFFFFFU;      /* forces the first write */
+
+static HAL_StatusTypeDef ConfigureFddSocket(void)
+{
+    uint8_t block = W5500_SOCKET_REG_BLOCK(W5500_SOCK_FDD);
+    uint8_t port[2];
+
+    if (hw5500 == NULL) return HAL_ERROR;
+    if (W5500_WriteByte(hw5500, W5500_Sn_RXBUF_SIZE, block, 0x00) != HAL_OK) return HAL_ERROR;
+    if (W5500_WriteByte(hw5500, W5500_Sn_TXBUF_SIZE, block, 0x02) != HAL_OK) return HAL_ERROR;
+    if (W5500_WriteByte(hw5500, W5500_Sn_MR, block, 0x42) != HAL_OK) return HAL_ERROR;   /* UDP, broadcast blocked */
+    port[0] = 0x1A; port[1] = 0x3E;                    /* source port 6718 (0x1A3E) */
+    if (W5500_WriteData(hw5500, W5500_Sn_PORT0, block, port, 2) != HAL_OK) return HAL_ERROR;
+    port[0] = 0x1A; port[1] = 0x3C;                    /* destination port 6716 (0x1A3C) */
+    if (W5500_WriteData(hw5500, W5500_Sn_DPORT0, block, port, 2) != HAL_OK) return HAL_ERROR;
+    if (W5500_WriteByte(hw5500, W5500_Sn_CR, block, W5500_Sn_CR_OPEN) != HAL_OK) return HAL_ERROR;
+    fdd_dest_ip_cached = 0xFFFFFFFFU;
+    FddUpdateDestination();
+    return HAL_OK;
+}
+
+static void FddUpdateDestination(void)
+{
+    uint32_t ip = CONF_master_down_IP;
+    uint8_t b[4];
+
+    if (hw5500 == NULL || ip == fdd_dest_ip_cached) return;
+    b[0] = (uint8_t)(ip >> 24); b[1] = (uint8_t)(ip >> 16);
+    b[2] = (uint8_t)(ip >> 8);  b[3] = (uint8_t)ip;
+    if (W5500_WriteData(hw5500, W5500_Sn_DIPR0, W5500_SOCKET_REG_BLOCK(W5500_SOCK_FDD), b, 4) == HAL_OK) {
+        fdd_dest_ip_cached = ip;
+    }
+}
+
+void Eth_FddUpSendRaw(const uint8_t *raw, uint16_t size)
+{
+    if (hw5500 == NULL || raw == NULL || size == 0) return;
+    if (W5500_GetTxFreeSize(hw5500, W5500_SOCK_FDD) < size) {
+        tx_error_count++;                              /* previous datagrams not yet sent: drop */
+        return;
+    }
+    if (W5500_SendData(hw5500, W5500_SOCK_FDD, raw, size) != HAL_OK) {
+        tx_error_count++;
+    }
 }
 
 /* ---- W5500 MACRAW access ------------------------------------------------------ */

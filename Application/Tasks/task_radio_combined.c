@@ -17,9 +17,11 @@
 #include "fec_codec.h"
 #include "task_tdma.h"
 #include "task_signaling.h"
+#include "task_ethernet.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "watchdog.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -108,6 +110,7 @@ void vRadioTask(void *argument)
         /* Woken by the ISR when a frame is complete; 1 tick fallback keeps the
          * TDMA slave timeout window (2 ms wide) serviced like the original main loop. */
         (void)ulTaskNotifyTake(pdTRUE, 1);
+        Watchdog_TaskCheckin(radio_task_handle);
 
         for (int n = 0; n < 8; n++) {                       /* bounded burst per wake-up */
             int got = (is_TDMA_master && CONF_radio.master_FDD == 2)
@@ -146,12 +149,7 @@ static inline uint8_t rxb(uint32_t idx)
     return RX_FIFO_data[idx & RX_FIFO_MASK];
 }
 
-/* ---- FDD up master: forward raw frames over UDP (hook, not implemented yet) ---- */
-__attribute__((weak)) void Eth_FddUpSendRaw(const uint8_t *raw, uint16_t size)
-{
-    (void)raw; (void)size;
-}
-
+/* ---- FDD up master: forward raw frames over UDP (Eth_FddUpSendRaw, task_ethernet.c) ---- */
 static int FDDup_RX_FIFO_dequeue(void)
 {
     uint32_t rd = RX_FIFO_RD_point;

@@ -8,13 +8,14 @@
   * NPR-70 Modem Firmware - FreeRTOS Port
   * 
   * This is the main entry point for the NPR-70 modem firmware running on
-  * FreeRTOS 11.1.0 LTS with STM32 HAL drivers.
+  * FreeRTOS 11.3.0 with STM32 HAL drivers.
   *
   * Architecture:
-  * - 9 FreeRTOS tasks with priority-based scheduling
-  * - Deferred interrupt processing for timing-critical TDMA
-  * - Mutex-protected SPI buses (SPI1 for SI4463, SPI2 for W5500+SRAM)
-  * - Queue-based inter-task communication
+  * - FreeRTOS tasks: Radio (RX dequeue), TDMA (radio housekeeping), Signaling, Ethernet,
+  *   DHCP/ARP, SNMP, Telnet, Serial CLI, Watchdog, Monitor
+  * - The Si4463 state machine runs in EXTI3/TIM2 interrupts (radio_core.c), SPI1 is owned by it
+  * - Mutex-protected SPI3 bus (W5500 + external SRAM)
+  * - Lock-free FIFOs radio <-> tasks, one queue (radio -> Ethernet)
   *
   ******************************************************************************
   */
@@ -65,8 +66,7 @@ ExtSRAM_Context_t hsram;  /* Non-static so it can be accessed from app_common.c 
 
 /* FreeRTOS handles - will be initialized in main() */
 // Task handles
-TaskHandle_t xRadioISRHandlerTask = NULL; /* legacy handle kept for Watchdog naming */
-TaskHandle_t xRadioProcessingTask = NULL; /* legacy handle kept for Watchdog naming */
+TaskHandle_t xRadioISRHandlerTask = NULL; /* Radio RX task handle (name kept from the old split design) */
 TaskHandle_t xTDMATask = NULL;
 TaskHandle_t xSignalingTask = NULL;
 TaskHandle_t xEthernetTask = NULL;
@@ -89,6 +89,7 @@ EventGroupHandle_t xSystemEvents = NULL;
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+static volatile uint8_t g_msi_pll_locked = 0;   /* 1 = MSI trimmed by LSE (MSIPLLEN) */
 static void MX_GPIO_Init(void);
 static void MX_SPI1_Init(void);
 static void MX_SPI3_Init(void);
@@ -117,15 +118,27 @@ static void vWatchdogTask(void *pvParameters)
     (void)pvParameters;
     TickType_t xLastWakeTime = xTaskGetTickCount();
     
-    /* Register only tasks that currently check in. */
+    uint8_t reported = 0;
+
+    /* Tasks that check in from their main loop (armed by the first check-in, so slow
+     * boot work such as the Si4463 bring-up is not judged). Signaling is not monitored:
+     * its period (6 s default) is longer than the IWDG timeout. */
+    Watchdog_RegisterTask(xRadioISRHandlerTask, "Radio", 2000);
     Watchdog_RegisterTask(xTDMATask, "TDMA", 2000);
+    Watchdog_RegisterTask(xEthernetTask, "Ethernet", 2000);
     
     for (;;) {
-        /* Refresh hardware watchdog */
-        Watchdog_Refresh();
-        
-        /* Check task watchdogs (optional - could log or take action) */
-        Watchdog_CheckTasks();
+        /* Feed the IWDG only while every monitored task is alive; otherwise let it
+         * expire and reset the unit (a hung radio/Ethernet task must not stay hung). */
+        if (Watchdog_CheckTasks() == HAL_OK) {
+            Watchdog_Refresh();
+            reported = 0;
+        } else if (!reported) {
+            char msg[96];
+            reported = 1;
+            (void)Watchdog_GetStatus(msg, sizeof(msg));
+            printf("WATCHDOG: task stalled, IWDG no longer fed\r\n%s", msg);
+        }
         
         /* Run every 1 second */
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(1000));
@@ -159,6 +172,7 @@ int main(void)
   printf("\r\n\r\nNPR-70, %s\r\n", FW_VERSION);
   printf("Build: %s %s\r\n", __DATE__, __TIME__);
   printf("Serial: 921600 baud, 8N1\r\n");
+  printf("Clock: 80 MHz, MSI %s\r\n", g_msi_pll_locked ? "locked to LSE (accurate)" : "free-running (no LSE crystal: TDMA timing is only +-1 %)");
   printf("=================================\r\n");
   printf("Boot: HAL Init OK\r\n");
 
@@ -373,7 +387,7 @@ int main(void)
   }
   
   /* Watchdog task - lowest priority, runs periodically */
-  if (xTaskCreate(vWatchdogTask, "Watchdog", 112, NULL, tskIDLE_PRIORITY + 1, &xWatchdogTask) != pdPASS) {
+  if (xTaskCreate(vWatchdogTask, "Watchdog", 192, NULL, tskIDLE_PRIORITY + 1, &xWatchdogTask) != pdPASS) {
     printf("FATAL: Failed to create Watchdog task!\r\n");
     Error_Handler();
   }
@@ -441,6 +455,24 @@ void SystemClock_Config(void)
   if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK)
   {
     Error_Handler();
+  }
+
+  /* MSI PLL mode (P2-8): the 4 MHz MSI that feeds the 80 MHz PLL is only good to ~1 % over
+   * temperature, far outside the TDMA timing budget. With the 32.768 kHz crystal (LSE) the MSI
+   * is locked to it, which brings the whole clock tree (and TIM2, the radio timebase) to
+   * crystal accuracy. Without a crystal (LSE never ready) we stay on the free-running MSI. */
+  __HAL_RCC_PWR_CLK_ENABLE();
+  HAL_PWR_EnableBkUpAccess();
+  __HAL_RCC_LSE_CONFIG(RCC_LSE_ON);
+  {
+    uint32_t t0 = HAL_GetTick();
+    while (!__HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) && (HAL_GetTick() - t0) < 1500U) { }
+  }
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY)) {
+    HAL_RCCEx_EnableMSIPLLMode();
+    g_msi_pll_locked = 1;
+  } else {
+    __HAL_RCC_LSE_CONFIG(RCC_LSE_OFF);
   }
 }
 

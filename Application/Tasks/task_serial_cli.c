@@ -35,6 +35,49 @@ static SerialCLI_Stats_t stats = {0};
 static CLI_Context_t cli_ctx;
 static uint8_t response_buffer[CLI_MAX_RESPONSE_LEN];
 
+/* IRQ-driven receive: one byte per HAL_UART_Receive_IT, collected in a ring buffer that the
+ * CLI task drains. Polling at 921600 baud lost characters whenever a higher-priority task ran
+ * for more than ~11 us (UART overrun). */
+#define CLI_RX_RING_SIZE   256U                  /* power of two */
+static volatile uint8_t  rx_ring[CLI_RX_RING_SIZE];
+static volatile uint32_t rx_ring_wr = 0, rx_ring_rd = 0;
+static uint8_t           rx_irq_byte;
+static TaskHandle_t      cli_task_handle = NULL;
+static volatile uint32_t rx_overflow = 0;
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    BaseType_t woken = pdFALSE;
+    if (huart != phuart) return;
+    if ((rx_ring_wr - rx_ring_rd) < CLI_RX_RING_SIZE) {
+        rx_ring[rx_ring_wr & (CLI_RX_RING_SIZE - 1U)] = rx_irq_byte;
+        rx_ring_wr++;
+    } else {
+        rx_overflow++;
+    }
+    (void)HAL_UART_Receive_IT(phuart, &rx_irq_byte, 1);
+    if (cli_task_handle != NULL) {
+        vTaskNotifyGiveFromISR(cli_task_handle, &woken);
+        portYIELD_FROM_ISR(woken);
+    }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart != phuart) return;
+    stats.rx_errors++;
+    __HAL_UART_CLEAR_OREFLAG(huart);
+    (void)HAL_UART_Receive_IT(huart, &rx_irq_byte, 1);   /* re-arm after overrun/framing error */
+}
+
+static int rx_ring_get(uint8_t *out)
+{
+    if (rx_ring_rd == rx_ring_wr) return 0;
+    *out = rx_ring[rx_ring_rd & (CLI_RX_RING_SIZE - 1U)];
+    rx_ring_rd++;
+    return 1;
+}
+
 static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line) {
     /* Exact-match parser keeps watch mode explicit and avoids surprising aliases. */
     if (strcmp(cmd_line, "status watch") == 0) {
@@ -90,6 +133,12 @@ void vSerialCLITask(void *argument) {
     static TickType_t next_watch_tick = 0;
     HAL_StatusTypeDef status;
     
+    /* Start interrupt-driven reception */
+    cli_task_handle = xTaskGetCurrentTaskHandle();
+    HAL_NVIC_SetPriority(USART2_IRQn, 6, 0);       /* below configMAX_SYSCALL_INTERRUPT_PRIORITY */
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+    (void)HAL_UART_Receive_IT(phuart, &rx_irq_byte, 1);
+
     /* Send welcome message */
     CLI_SendWelcome(&cli_ctx);
     CLI_SendPrompt(&cli_ctx);
@@ -103,8 +152,14 @@ void vSerialCLITask(void *argument) {
             next_watch_tick = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
         }
 
-        /* Read one character with timeout */
-        status = HAL_UART_Receive(phuart, &rx_char, 1, 100);
+        /* Next character from the ring; sleep up to 100 ms (watch mode tick) when empty */
+        if (!rx_ring_get(&rx_char)) {
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+            if (!rx_ring_get(&rx_char)) {
+                continue;
+            }
+        }
+        status = HAL_OK;
         
         if (status == HAL_OK) {
             stats.chars_received++;
