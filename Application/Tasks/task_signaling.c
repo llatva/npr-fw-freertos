@@ -25,6 +25,7 @@
 #include "si4463_driver.h"
 #include "w5500_driver.h"
 #include "task_tdma.h"
+#include "task_dhcp_arp.h"
 
 /* Private defines -----------------------------------------------------------*/
 #define SIGNALING_PERIOD_MS         (CONF_signaling_period * 2000)  // 2x config period in ms
@@ -61,7 +62,6 @@ static int time_counter_last_ack = 0;
 static uint8_t loc_data[60] PLACE_IN_SRAM2;
 
 /* External variables --------------------------------------------------------*/
-extern uint32_t last_rframe_seen;
 extern SPI_HandleTypeDef hspi1;  // For SI4463
 extern SPI_HandleTypeDef hspi3;  // For W5500
 
@@ -578,11 +578,14 @@ static void Signaling_ConnectACKProcess(uint8_t *raw_data) {
     }
     LAN_conf_applied.LAN_DNS_value = local_DNS_value;
     
-    // TODO: Implement LAN reset if needed
-    // if (need_LAN_reset) {
-    //     W5500_Reconfigure();
-    //     DHCP_ResetTable();
-    // }
+    if (need_LAN_reset) {
+        /* Apply new LAN parameters received from master and refresh lease state. */
+        if (DHCPARPTask_ApplyNetworkConfig() == 0) {
+            DHCP_ResetTable();
+        } else {
+            printf("[Signaling] Warning: failed to apply LAN config to W5500\r\n");
+        }
+    }
     
     my_client_radio_connexion_state = 2;
     connect_state_machine_counter = 0;
@@ -838,8 +841,12 @@ static void Signaling_PeriodicCall(void) {
             
             // Check if need to trigger TX
             timer_snapshot = GetMicrosecondTimer();
-            if ((timer_snapshot - last_rframe_seen) > CONF_radio_timeout_small) {
-                // TODO: Trigger SI4463 TX preparation
+            if ((timer_snapshot - TDMA_slave_last_master_top) > CONF_radio_timeout_small) {
+                /* Keep TDMA timing alive and force a radio TX opportunity. */
+                if (CONF_radio.state_ON_OFF && xRadioTxQueue != NULL &&
+                    uxQueueMessagesWaiting(xRadioTxQueue) == 0) {
+                    TDMA_NULL_frame_init(70);
+                }
             }
         }
         

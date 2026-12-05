@@ -172,6 +172,41 @@ void DHCPARPTask_GetStats(DHCPARPStats_t *pstats) {
 }
 
 /**
+ * @brief Apply current LAN configuration to W5500 network registers
+ */
+int DHCPARPTask_ApplyNetworkConfig(void) {
+    uint8_t ip_bytes[4];
+    uint32_t gateway;
+
+    if (pw5500 == NULL) {
+        return -1;
+    }
+
+    gateway = LAN_conf_applied.LAN_def_route_activ ? LAN_conf_applied.LAN_def_route : 0U;
+
+    IP_int2char(gateway, ip_bytes);
+    if (W5500_WriteData(pw5500, W5500_GAR0, W5500_COMMON_REG_BLOCK, ip_bytes, 4) != HAL_OK) {
+        return -1;
+    }
+
+    IP_int2char(LAN_conf_applied.LAN_subnet_mask, ip_bytes);
+    if (W5500_WriteData(pw5500, W5500_SUBR0, W5500_COMMON_REG_BLOCK, ip_bytes, 4) != HAL_OK) {
+        return -1;
+    }
+
+    if (W5500_WriteData(pw5500, W5500_SHAR0, W5500_COMMON_REG_BLOCK, CONF_modem_MAC, 6) != HAL_OK) {
+        return -1;
+    }
+
+    IP_int2char(LAN_conf_applied.LAN_modem_IP, ip_bytes);
+    if (W5500_WriteData(pw5500, W5500_SIPR0, W5500_COMMON_REG_BLOCK, ip_bytes, 4) != HAL_OK) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/**
  * @brief Reset DHCP table
  */
 void DHCP_ResetTable(void) {

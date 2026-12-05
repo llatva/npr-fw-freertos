@@ -70,6 +70,12 @@ void vDHCPARPTask(void *argument);
 void DHCPARPTask_GetStats(DHCPARPStats_t *stats);
 
 /**
+ * @brief Apply current LAN configuration to W5500 network registers
+ * @retval 0 on success, -1 on error
+ */
+int DHCPARPTask_ApplyNetworkConfig(void);
+
+/**
  * @brief Reset DHCP table
  */
 void DHCP_ResetTable(void);

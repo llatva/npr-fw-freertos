@@ -340,9 +340,12 @@ void TDMATask_Init(SI4463_Context_t *si4463_ctx)
         tdma_table_offset[i] = 0;
     }
     
-    /* Load configuration from flash */
-    /* TODO: Read from config flash */
-    conf_tdma_frame_duration = TDMA_FRAME_DURATION_US;
+    /* Load frame duration from active runtime configuration (flash-backed via config loader). */
+    if (CONF_TDMA_frame_duration >= 20000U && CONF_TDMA_frame_duration <= 1000000U) {
+        conf_tdma_frame_duration = CONF_TDMA_frame_duration;
+    } else {
+        conf_tdma_frame_duration = TDMA_FRAME_DURATION_US;
+    }
 }
 
 /**
