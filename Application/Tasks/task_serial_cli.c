@@ -57,7 +57,7 @@ int SerialCLI_Init(UART_HandleTypeDef *huart) {
     memset(&stats, 0, sizeof(stats));
     
     /* Initialize CLI context */
-    CLI_Init(&cli_ctx, SerialCLI_OutputFunc, NULL, response_buffer, sizeof(response_buffer));
+    CLI_Init(&cli_ctx, SerialCLI_OutputFunc, NULL, 1, response_buffer, sizeof(response_buffer));
     
     return 0;
 }

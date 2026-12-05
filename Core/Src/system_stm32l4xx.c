@@ -14,6 +14,10 @@
 
 #include "stm32l4xx.h"
 
+#ifndef VECT_TAB_OFFSET
+#define VECT_TAB_OFFSET 0x00000000U
+#endif
+
 /** @addtogroup STM32L4xx_System_Private_Variables
   * @{
   */
@@ -78,7 +82,7 @@ void SystemInit(void)
 #ifdef VECT_TAB_SRAM
   SCB->VTOR = SRAM_BASE | VECT_TAB_OFFSET; /* Vector Table Relocation in Internal SRAM */
 #else
-  SCB->VTOR = FLASH_BASE; /* Vector Table Relocation in Internal FLASH at 0x08000000 */
+  SCB->VTOR = FLASH_BASE | VECT_TAB_OFFSET; /* Vector Table Relocation in Internal FLASH */
 #endif
 }
 

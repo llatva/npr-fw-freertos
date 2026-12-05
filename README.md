@@ -2,7 +2,7 @@
 
 This repository contains the NPR-70 modem firmware ported from mbed OS to FreeRTOS.
 
-**🟢 CORE PROTOCOL IMPLEMENTATION COMPLETE (v1.8) - READY FOR HARDWARE TEST** 
+**🟢 CORE PROTOCOL + DFU BOOTLOADER IMPLEMENTATION COMPLETE (v1.8) - READY FOR HARDWARE TEST** 
 
 ## Project Overview
 
@@ -136,15 +136,41 @@ This configuration provides the best balance of performance and reliability.
 
 ### Build Commands
 ```bash
-# Clean build
+# Show help (default target)
+make
+
+# Build application firmware (ELF/HEX/BIN + memory/app-region report)
+make build
+
+# Build standalone DFU handoff bootloader
+make bootloader
+
+# Full rebuild of application firmware
+make rebuild
+
+# Remove build artifacts
 make clean
+```
 
-# Build firmware
-make -j$(nproc)
+### Flashing Commands
+```bash
+# Flash bootloader to start of flash (0x08000000)
+make flash-bootloader
 
-# Flash (requires st-flash or compatible)
+# Flash application via ST-LINK to app base (0x08002000)
+make flash-app-stlink
+
+# Flash application via USB DFU to app base (0x08002000)
+make dfu-flash
+
+# Alias of flash-app-stlink
 make flash
 ```
+
+### Bootloader/App Layout
+- Bootloader region: `0x08000000..0x08001FFF` (8 KB reserved)
+- Application base: `0x08002000`
+- Application vector table is relocated at build time with `VECT_TAB_OFFSET=0x00002000`.
 
 ## Configuration
 
@@ -200,7 +226,8 @@ Connect via telnet to port 23 for remote configuration:
 telnet <modem-ip> 23
 ```
 
-Both serial and telnet consoles provide identical command sets and functionality.
+Both serial and telnet consoles provide the same operational command set for normal modem control.
+The `dfu` command is intentionally restricted to the local serial console.
 
 ### Available Commands
 
@@ -217,6 +244,7 @@ radio on/off      - Enable/disable radio transceiver
 save              - Save configuration to flash memory
 set <param> <val> - Set configuration parameter
 reset_to_default  - Factory reset (restore defaults and reboot)
+dfu               - Enter STM32 ROM DFU mode
 reboot            - Restart the modem
 exit, logout      - Close connection (Telnet only)
 ```

@@ -1,13 +1,13 @@
 # NPR-70 FreeRTOS Porting Status
 
-**Date**: June 7, 2026  
+**Date**: December 5, 2026  
 **Port Version**: 1.8  
 **Original Firmware**: F4HDK NPR-70 mbed OS (2020-05-16)  
 **Target Platform**: STM32L432KC + FreeRTOS 11.1.0 LTS
 
 ---
 
-## Overall Status: 🟢 CORE PROTOCOL IMPLEMENTATION COMPLETE - READY FOR HARDWARE TEST
+## Overall Status: 🟢 CORE PROTOCOL + DFU BOOTLOADER COMPLETE - READY FOR HARDWARE TEST
 
 **MAJOR MILESTONES ACHIEVED**: 
 - ✅ Full Radio ↔ IPv4 routing operational in both directions (v1.7)
@@ -57,7 +57,7 @@ The firmware now supports full bidirectional data flow through the radio link pl
 | Ethernet Task (RX+TX) | ✅ Complete | RX polling, IPv4→radio routing, ARP proxy, segmentation |
 | DHCP/ARP Task | ✅ Complete | UDP socket I/O, DHCP server, ARP proxy |
 | Monitor Task | ✅ Complete | Temperature recalibration check, stack monitoring |
-| Firmware Update | ❌ Missing | No OTA/bootloader mechanism |
+| Firmware Update / DFU Bootloader | ✅ Complete | ROM DFU handoff bootloader in `bootloader/`, app base `0x08002000` |
 
 ---
 
@@ -86,6 +86,14 @@ Memory Usage (with external SRAM mandatory):
 - **FPU**: Hard float (fpv4-sp-d16)
 - **Specs**: nano.specs (newlib-nano)
 - **C Standard**: GNU11
+
+### Build/Flash Workflow (Updated)
+- `make` now prints help by default.
+- `make build` builds app (`ELF/HEX/BIN`) and reports app-region usage.
+- `make bootloader` builds the DFU handoff bootloader in `bootloader/`.
+- `make flash-bootloader` flashes bootloader to `0x08000000` using `st-flash`.
+- `make flash-app-stlink` flashes app binary to `0x08002000` using `st-flash`.
+- `make dfu-flash` flashes app binary to `0x08002000` using `dfu-util`.
 
 ---
 
@@ -145,7 +153,7 @@ Memory Usage (with external SRAM mandatory):
 
 ### ❌ Not Implemented (Advanced Features)
 
-- [ ] Firmware update mechanism (OTA/bootloader)
+- [ ] OTA update protocol (network-delivered update process)
 
 ---
 

@@ -33,7 +33,7 @@ _Min_Stack_Size = 0x600;  /* 1.5KB for main stack (MSP) (reduced from 2KB) */
 /* Specify the memory areas */
 MEMORY
 {
-  FLASH      (rx)  : ORIGIN = 0x08000000, LENGTH = 254K   /* Application flash */
+  FLASH      (rx)  : ORIGIN = 0x08002000, LENGTH = 246K   /* Application flash (after 8KB bootloader) */
   CONFIG     (r)   : ORIGIN = 0x0803F800, LENGTH = 2K     /* Persistent config storage */
   SRAM1      (rwx) : ORIGIN = 0x20000000, LENGTH = 48K    /* Main SRAM */
   SRAM2      (rwx) : ORIGIN = 0x10000000, LENGTH = 16K    /* SRAM2 (optional for DMA) */

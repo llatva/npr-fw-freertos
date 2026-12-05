@@ -290,7 +290,7 @@ int TelnetTask_Init(W5500_Context_t *w5500_ctx) {
     memset(&stats, 0, sizeof(stats));
     
     /* Initialize CLI context */
-    CLI_Init(&cli_ctx, Telnet_OutputFunc, NULL, response_buffer, sizeof(response_buffer));
+    CLI_Init(&cli_ctx, Telnet_OutputFunc, NULL, 0, response_buffer, sizeof(response_buffer));
     
     /* Initialize state */
     telnet_state = TELNET_STATE_CLOSED;

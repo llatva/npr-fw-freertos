@@ -23,15 +23,63 @@
 #define CMD_RESULT_EXIT    1
 #define CMD_RESULT_REBOOT  2
 
+#define SYS_DFU_ROM_BASE_ADDR 0x1FFF0000U
+
+/* Private function prototypes -----------------------------------------------*/
+static void CLI_EnterSystemDFU(void);
+
+/* Private functions ---------------------------------------------------------*/
+
+/**
+ * @brief Jump to STM32 system memory ROM DFU bootloader
+ */
+static void CLI_EnterSystemDFU(void) {
+    typedef void (*BootJump_t)(void);
+    uint32_t jump_addr = *(__IO uint32_t *)(SYS_DFU_ROM_BASE_ADDR + 4U);
+    BootJump_t jump_to_boot = (BootJump_t)jump_addr;
+
+    __disable_irq();
+
+    /* Stop SysTick before leaving the application context. */
+    SysTick->CTRL = 0U;
+    SysTick->LOAD = 0U;
+    SysTick->VAL = 0U;
+
+    /* Disable and clear all NVIC interrupts. */
+    for (uint32_t i = 0; i < 8U; i++) {
+        NVIC->ICER[i] = 0xFFFFFFFFU;
+        NVIC->ICPR[i] = 0xFFFFFFFFU;
+    }
+
+    HAL_RCC_DeInit();
+    HAL_DeInit();
+
+    __HAL_RCC_SYSCFG_CLK_ENABLE();
+    __HAL_SYSCFG_REMAPMEMORY_SYSTEMFLASH();
+
+    SCB->VTOR = SYS_DFU_ROM_BASE_ADDR;
+    __set_MSP(*(__IO uint32_t *)SYS_DFU_ROM_BASE_ADDR);
+    __DSB();
+    __ISB();
+
+    jump_to_boot();
+
+    while (1) {
+        /* Should never return. */
+    }
+}
+
 /* Public functions ----------------------------------------------------------*/
 
 /**
  * @brief Initialize CLI context
  */
 void CLI_Init(CLI_Context_t *ctx, CLI_OutputFunc_t output_func, 
-              void *user_data, uint8_t *response_buffer, uint16_t buffer_size) {
+              void *user_data, uint8_t allow_dfu_command,
+              uint8_t *response_buffer, uint16_t buffer_size) {
     ctx->output_func = output_func;
     ctx->user_data = user_data;
+    ctx->allow_dfu_command = allow_dfu_command;
     ctx->response_buffer = response_buffer;
     ctx->response_size = buffer_size;
 }
@@ -77,36 +125,39 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
     
     /* Command: help */
     if (strcmp(cmd_str, "help") == 0 || strcmp(cmd_str, "?") == 0 || strcmp(cmd_str, "apua") == 0) {
-        const char *help_msg = 
-            "Available commands:\r\n"
-            "  help, ?, apua     - Show this help\r\n"
-            "  version           - Show firmware version\r\n"
-            "  status            - Show detailed modem status\r\n"
-            "  who               - Show detailed client table\r\n"
-            "  show config       - Display configuration\r\n"
-            "  show tasks        - Display FreeRTOS tasks\r\n"
-            "  show memory       - Display memory usage\r\n"
-            "  show dhcp         - Display DHCP/ARP entries\r\n"
-            "  radio on/off      - Enable/disable radio\r\n"
-            "  radio diag        - Show radio diagnostics\r\n"
-            "  test tx <count>   - Send N test packets (1-1000)\r\n"
-            "  save              - Save configuration to flash\r\n"
-            "  set <param> <val> - Set parameter (see below)\r\n"
-            "  reset_to_default  - Factory reset (restore defaults)\r\n"
-            "  reboot            - Restart the modem\r\n"
-            "  exit, logout      - Close connection\r\n"
-            "  73                - Ham radio goodbye\r\n\r\n"
-            "Set parameters:\r\n"
-            "  callsign, is_master, network_id, frequency\r\n"
-            "  modulation, freq_shift, RF_power\r\n"
-            "  radio_on_at_start, master_FDD\r\n"
-            "  telnet_active, telnet_routed\r\n"
-            "  modem_IP, netmask, IP_begin\r\n"
-            "  DHCP_active, DNS_active, def_route_active\r\n"
-            "  DNS_value, def_route_val\r\n"
-            "  master_IP_size, client_req_size, master_down_IP\r\n";
-        strcpy((char *)tx_data, help_msg);
-        len = strlen(help_msg);
+        len = snprintf((char *)tx_data, ctx->response_size,
+                       "Available commands:\r\n"
+                       "  help, ?, apua     - Show this help\r\n"
+                       "  version           - Show firmware version\r\n"
+                       "  status            - Show detailed modem status\r\n"
+                       "  who               - Show detailed client table\r\n"
+                       "  show config       - Display configuration\r\n"
+                       "  show tasks        - Display FreeRTOS tasks\r\n"
+                       "  show memory       - Display memory usage\r\n"
+                       "  show dhcp         - Display DHCP/ARP entries\r\n"
+                       "  radio on/off      - Enable/disable radio\r\n"
+                       "  radio diag        - Show radio diagnostics\r\n"
+                       "  test tx <count>   - Send N test packets (1-1000)\r\n"
+                       "  save              - Save configuration to flash\r\n"
+                       "  set <param> <val> - Set parameter (see below)\r\n"
+                       "  reset_to_default  - Factory reset (restore defaults)\r\n"
+                       "%s"
+                       "  reboot            - Restart the modem\r\n"
+                       "  exit, logout      - Close connection\r\n"
+                       "  73                - Ham radio goodbye\r\n\r\n"
+                       "Set parameters:\r\n"
+                       "  callsign, is_master, network_id, frequency\r\n"
+                       "  modulation, freq_shift, RF_power\r\n"
+                       "  radio_on_at_start, master_FDD\r\n"
+                       "  telnet_active, telnet_routed\r\n"
+                       "  modem_IP, netmask, IP_begin\r\n"
+                       "  DHCP_active, DNS_active, def_route_active\r\n"
+                       "  DNS_value, def_route_val\r\n"
+                       "  master_IP_size, client_req_size, master_down_IP\r\n",
+                       ctx->allow_dfu_command ? "  dfu               - Enter STM32 ROM DFU mode\r\n" : "");
+        if (len < 0) {
+            len = 0;
+        }
     }
     /* Command: version */
     else if (strcmp(cmd_str, "version") == 0) {
@@ -943,6 +994,31 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
         
         vTaskDelay(pdMS_TO_TICKS(100));
         return CMD_RESULT_REBOOT;
+    }
+    /* Command: dfu */
+    else if (strcmp(cmd_str, "dfu") == 0) {
+        if (!ctx->allow_dfu_command) {
+            const char *msg = "DFU command is only available on local serial console.\r\n";
+            strcpy((char *)tx_data, msg);
+            len = strlen(msg);
+            if (ctx->output_func && len > 0) {
+                ctx->output_func(tx_data, len, ctx->user_data);
+            }
+            return CMD_RESULT_NORMAL;
+        }
+
+        const char *msg = "Entering STM32 ROM DFU mode...\r\n";
+        strcpy((char *)tx_data, msg);
+        len = strlen(msg);
+
+        /* Send response first so the user sees the mode switch reason. */
+        if (ctx->output_func && len > 0) {
+            ctx->output_func(tx_data, len, ctx->user_data);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+        CLI_EnterSystemDFU();
+        len = 0;
     }
     /* Command: exit/logout */
     else if (strcmp(cmd_str, "exit") == 0 || strcmp(cmd_str, "logout") == 0) {
