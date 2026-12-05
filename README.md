@@ -599,6 +599,16 @@ FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 We conducted a deep security execution review (`REVIEW.md`). The firmware correctly patches the following hardware/memory optimizations: internally resizing packets avoiding Ethernet packet 1500-byte truncations; enforcing the Memory Map alias rules ensuring that `_estack` doesn't bleed into `SRAM2`; and creating ISR deadlock-proof `syscalls` handlers.
 Enjoy a safer Boot sequence!
 
+### 2026-12-05: v1.11.2 - Re-review fixes (REVIEW-OPUS.md R2-1, R2-3 to R2-9)
+- **W5500 addresses at boot**: MAC, IP, netmask and gateway are now written when the Ethernet task starts (before this they were only written after a `set` command or a LAN update from the master, so telnet/SNMP/DHCP ran with IP 0.0.0.0)
+- **Gateway rule as the original**: the W5500 gateway register holds the default route only on a master with `telnet_routed` on, otherwise 0. `set telnet_routed` and `set is_master` re-apply it immediately
+- **Link bounce**: when an already set modem IP or netmask changes, the Ethernet link goes down for 2 s so LAN hosts forget the old ARP entry. The PHY stays on auto-negotiation (the original forced 10 Mb full duplex, which gives a duplex mismatch against auto-negotiating switches)
+- **W5500 socket buffers**: all 8 sockets are sized before any is opened (unused sockets 0 KB, total 14 KB RX / 12 KB TX) instead of leaving three unused sockets at the 2 KB default (over the 16 KB limit)
+- **Temperature check**: the Si4463 temperature is sampled at the end of a TX burst (TX->RX transition), as in the original, not while a frame may be arriving. FDD-up master: a TX->RX transition is simulated every 30 s (re-arms the receiver). Radio off or idle master: sampled directly. A failed recalibration resets the unit
+- **Si4463 bring-up failure**: 3 attempts, then reboot after 5 s unless a key is pressed on the serial console (as the original)
+- **ARP hold buffer**: a radio->LAN packet waiting for ARP is dropped after 1 s instead of possibly being sent minutes later
+- **Late client slot**: if the slot time is already past when the allocation is decoded, the burst is skipped (counted as `late slots skipped` in `radio diag`) instead of firing about 16 s later in another station's slot
+
 ### 2026-12-05: v1.11.1 - Signaling in one task
 - Received signaling frames are queued by the radio task and processed by the signaling task (queue of 3, sleeps until a frame arrives or the periodic call is due). All signaling frames are now built in one task, as in the original single-context firmware; the signaling mutex is gone and the task stack is 320 words
 - A full queue drops the frame (counted in `sig_rx_dropped`); CONNECT/WHOIS are repeated by the peers

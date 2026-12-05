@@ -46,6 +46,8 @@ static uint16_t rx_buffer_size = 0;
 static uint8_t  temp_Eth_buffer[1600] PLACE_IN_SRAM2;
 static uint32_t temp_Eth_buff_IP;
 static int      temp_Eth_buff_size = 0;
+static TickType_t temp_Eth_buff_tick;          /* when the packet was put on hold */
+#define TEMP_ETH_HOLD_MS    1000U              /* drop the held packet after this */
 
 /* Statistics */
 static uint32_t rx_packet_count = 0;
@@ -91,6 +93,10 @@ void vEthernetTask(void *argument)
 
     printf("Ethernet task started\r\n");
 
+    /* MAC / IP / netmask / gateway first (original W5500_initial_configure) */
+    if (DHCPARPTask_ApplyNetworkConfig() != 0) {
+        printf("Ethernet task: WARNING network address setup failed\r\n");
+    }
     /* Configure W5500 sockets once after scheduler starts (mutex-safe context). */
     if (W5500_ConfigureAppSockets(hw5500) != HAL_OK) {
         printf("Ethernet task: WARNING socket init failed\r\n");
@@ -425,6 +431,7 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size)
             /* hold the packet until the ARP reply arrives (Eth_FlushTempBuffer) */
             temp_Eth_buff_IP = LAN_dest_IP;
             temp_Eth_buff_size = local_size + 14;
+            temp_Eth_buff_tick = xTaskGetTickCount();
             memcpy(temp_Eth_buffer, eth_frame, (size_t)temp_Eth_buff_size);
         }
     }
@@ -442,14 +449,18 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size)
  */
 void Eth_FlushTempBuffer(uint32_t loc_IP)
 {
-    if (temp_Eth_buff_size > 0) {
-        if (loc_IP == temp_Eth_buff_IP &&
-            DHCP_ARP_LookforMACFromIP(temp_Eth_buffer, loc_IP)) {   /* puts the MAC in the header */
+    if (temp_Eth_buff_size <= 0) {
+        return;
+    }
+    if ((xTaskGetTickCount() - temp_Eth_buff_tick) > pdMS_TO_TICKS(TEMP_ETH_HOLD_MS)) {
+        temp_Eth_buff_size = 0;                                      /* too old: drop */
+        return;
+    }
+    if (loc_IP == temp_Eth_buff_IP) {
+        if (DHCP_ARP_LookforMACFromIP(temp_Eth_buffer, loc_IP)) {   /* puts the MAC in the header */
             (void)Eth_SendRawFrame(temp_Eth_buffer, (uint16_t)temp_Eth_buff_size);
-            temp_Eth_buff_size = 0;
-        } else if (loc_IP == temp_Eth_buff_IP) {
-            temp_Eth_buff_size = 0;
         }
+        temp_Eth_buff_size = 0;
     }
 }
 

@@ -598,7 +598,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                           "  Temperature: %u°C\r\n"
                           "  RX frames: %lu  dropped: %lu\r\n"
                           "  TX frames: %lu  purged: %lu  fifo-full: %lu\r\n"
-                          "  IRQs: %lu  CTS timeouts: %lu\r\n",
+                          "  IRQs: %lu  CTS timeouts: %lu  late slots skipped: %lu\r\n",
                           CONF_radio.state_ON_OFF ? "ON" : "OFF",
                           420 + (CONF_frequency_HD / 1000),
                           CONF_frequency_HD % 1000,
@@ -611,7 +611,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                           (unsigned long)radio_stats.rx_frames, (unsigned long)radio_stats.rx_dropped,
                           (unsigned long)radio_stats.tx_frames, (unsigned long)radio_stats.tx_purged,
                           (unsigned long)radio_stats.tx_fifo_dropped,
-                          (unsigned long)radio_stats.irq_count, (unsigned long)radio_stats.cts_timeouts);
+                          (unsigned long)radio_stats.irq_count, (unsigned long)radio_stats.cts_timeouts,
+                          (unsigned long)radio_stats.tx_slot_skipped);
             
             /* Note: For detailed chip status (PLL lock, FIFO status, etc.),
              * would need to call SI4463 driver functions to read registers.
@@ -734,14 +735,16 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 is_TDMA_master = 1;
                 strcpy((char *)tx_data, "Master mode enabled\r\n");
                 len = strlen((char *)tx_data);
-                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT | CLI_SET_APPLY_RADIO_QUEUE_RESET |
+                                   CLI_SET_APPLY_NETCFG;   /* gateway depends on the role */
                 set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 is_TDMA_master = 0;
                 strcpy((char *)tx_data, "Client mode enabled\r\n");
                 len = strlen((char *)tx_data);
-                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT | CLI_SET_APPLY_RADIO_QUEUE_RESET |
+                                   CLI_SET_APPLY_NETCFG;   /* gateway depends on the role */
                 set_valid = 1;
             }
             else {
@@ -862,12 +865,14 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 is_telnet_routed = 1;
                 strcpy((char *)tx_data, "Telnet routed: yes\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;   /* W5500 gateway register */
                 set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 is_telnet_routed = 0;
                 strcpy((char *)tx_data, "Telnet routed: no\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;   /* W5500 gateway register */
                 set_valid = 1;
             }
             else {

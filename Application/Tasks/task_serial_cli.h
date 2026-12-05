@@ -64,6 +64,9 @@ void vSerialCLITask(void *argument);
  */
 void SerialCLI_GetStats(SerialCLI_Stats_t *stats);
 
+/** Bytes received on the console since boot (operator-presence check at boot). */
+uint32_t SerialCLI_RxByteCount(void);
+
 #ifdef __cplusplus
 }
 #endif

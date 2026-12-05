@@ -489,25 +489,41 @@ HAL_StatusTypeDef W5500_InitTCPServerSocket(W5500_Context_t *ctx, uint8_t sock, 
   */
 HAL_StatusTypeDef W5500_ConfigureAppSockets(W5500_Context_t *ctx)
 {
+    /* Buffer sizes in KB for sockets 0..7, as the original W5500_initial_configure:
+     * 0 MACRAW, 1 telnet, 2 RTP (unused), 3 DHCP, 4 FDD (TX only), 5 SNMP, 6-7 unused.
+     * The W5500 packs the buffers in socket order into 16 KB RX + 16 KB TX, so all
+     * sockets are sized before any is opened and unused ones are set to 0
+     * (the reset default is 2 KB each, which would exceed 16 KB). */
+    static const uint8_t rx_kb[8] = { 8, 2, 0, 2, 0, 2, 0, 0 };
+    static const uint8_t tx_kb[8] = { 4, 2, 0, 2, 2, 2, 0, 0 };
+
     if (ctx == NULL) {
         return HAL_ERROR;
     }
-    
-    /* Socket 0: DHCP Server (UDP port 67) */
+
+    for (uint8_t sock = 0; sock < 8U; sock++) {
+        uint8_t block = W5500_SOCKET_REG_BLOCK(sock);
+        if (W5500_WriteByte(ctx, W5500_Sn_RXBUF_SIZE, block, rx_kb[sock]) != HAL_OK ||
+            W5500_WriteByte(ctx, W5500_Sn_TXBUF_SIZE, block, tx_kb[sock]) != HAL_OK) {
+            return HAL_ERROR;
+        }
+    }
+
+    /* Socket 3: DHCP server (UDP port 67) */
     if (W5500_InitUDPSocket(ctx, W5500_SOCK_DHCP, 67) != HAL_OK) {
         return HAL_ERROR;
     }
-    
-    /* Socket 3: SNMP Agent (UDP port 161) */
+
+    /* Socket 5: SNMP agent (UDP port 161) */
     if (W5500_InitUDPSocket(ctx, W5500_SOCK_SNMP, 161) != HAL_OK) {
         return HAL_ERROR;
     }
-    
-    /* Socket 4: Telnet Server (TCP port 23) */
+
+    /* Socket 1: telnet server (TCP port 23) */
     if (W5500_InitTCPServerSocket(ctx, W5500_SOCK_TELNET, 23) != HAL_OK) {
         return HAL_ERROR;
     }
-    
+
     return HAL_OK;
 }
 

@@ -65,6 +65,7 @@ static int DHCPServer(void);
 static void ARPProxy(const uint8_t *frame);
 static void ARPClientAnswerTreatment(const uint8_t *frame);
 static void DHCPARPPeriodicFreeTable(void);
+static void LinkBounceService(void);
 
 /* Helper functions ----------------------------------------------------------*/
 
@@ -132,6 +133,8 @@ void vDHCPARPTask(void *argument) {
     for (;;) {
         // Wait for next period
         vTaskDelayUntil(&xLastWakeTime, xPeriod);
+
+        LinkBounceService();
         
         // Run DHCP server if enabled: drain the socket (bounded), a DORA exchange needs 2 round trips
         if (LAN_conf_applied.DHCP_server_active) {
@@ -158,18 +161,54 @@ void DHCPARPTask_GetStats(DHCPARPStats_t *pstats) {
     }
 }
 
+/* Ethernet link bounce after an address change (original W5500_re_configure_periodic_call):
+ * the PHY is held down for LINK_BOUNCE_TICKS x 100 ms so LAN hosts drop stale ARP entries. */
+#define LINK_BOUNCE_TICKS   20U
+static volatile uint8_t link_bounce_request = 0;
+static uint32_t link_bounce_ticks = 0;
+
+static void LinkBounceService(void)
+{
+    if (link_bounce_request) {
+        link_bounce_request = 0;
+        if (W5500_WriteByte(pw5500, W5500_PHYCFGR, W5500_COMMON_REG_BLOCK, 0x70) == HAL_OK) {   /* PHY power down */
+            link_bounce_ticks = LINK_BOUNCE_TICKS;
+            printf("[LAN] address changed: Ethernet link down for 2 s\r\n");
+        }
+    } else if (link_bounce_ticks > 0U && --link_bounce_ticks == 0U) {
+        (void)W5500_WriteByte(pw5500, W5500_PHYCFGR, W5500_COMMON_REG_BLOCK, 0xF8);           /* auto-negotiation */
+    }
+}
+
+static uint32_t IP_bytes2int(const uint8_t *b)
+{
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
 /**
  * @brief Apply current LAN configuration to W5500 network registers
+ * @note  Called once at Ethernet task start (original W5500_initial_configure) and after
+ *        every LAN change. A change of an already programmed IP or netmask also bounces
+ *        the Ethernet link (handled by the DHCP/ARP task).
  */
 int DHCPARPTask_ApplyNetworkConfig(void) {
     uint8_t ip_bytes[4];
-    uint32_t gateway;
+    uint8_t cur_ip[4] = {0}, cur_mask[4] = {0};
+    uint32_t gateway, old_ip, old_mask;
 
     if (pw5500 == NULL) {
         return -1;
     }
 
-    gateway = LAN_conf_applied.LAN_def_route_activ ? LAN_conf_applied.LAN_def_route : 0U;
+    /* As the original: the modem's own IP stack (telnet/SNMP/DHCP replies) only uses the
+     * default route on a master with telnet routing enabled. */
+    gateway = (LAN_conf_applied.LAN_def_route_activ && is_telnet_routed && is_TDMA_master)
+                  ? LAN_conf_applied.LAN_def_route : 0U;
+
+    (void)W5500_ReadData(pw5500, W5500_SIPR0, W5500_COMMON_REG_BLOCK, cur_ip, 4);
+    (void)W5500_ReadData(pw5500, W5500_SUBR0, W5500_COMMON_REG_BLOCK, cur_mask, 4);
+    old_ip = IP_bytes2int(cur_ip);
+    old_mask = IP_bytes2int(cur_mask);
 
     IP_int2char(gateway, ip_bytes);
     if (W5500_WriteData(pw5500, W5500_GAR0, W5500_COMMON_REG_BLOCK, ip_bytes, 4) != HAL_OK) {
@@ -190,6 +229,10 @@ int DHCPARPTask_ApplyNetworkConfig(void) {
         return -1;
     }
 
+    if (old_ip != 0U &&
+        (old_ip != LAN_conf_applied.LAN_modem_IP || old_mask != LAN_conf_applied.LAN_subnet_mask)) {
+        link_bounce_request = 1;
+    }
     return 0;
 }
 

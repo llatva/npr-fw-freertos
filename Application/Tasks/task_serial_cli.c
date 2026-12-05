@@ -70,6 +70,12 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     (void)HAL_UART_Receive_IT(huart, &rx_irq_byte, 1);   /* re-arm after overrun/framing error */
 }
 
+/** Total bytes received on the console since boot (used to detect operator presence). */
+uint32_t SerialCLI_RxByteCount(void)
+{
+    return rx_ring_wr;
+}
+
 static int rx_ring_get(uint8_t *out)
 {
     if (rx_ring_rd == rx_ring_wr) return 0;

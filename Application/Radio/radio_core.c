@@ -74,7 +74,7 @@ static uint8_t           channel_TX, channel_RX;
 static volatile uint8_t  lock_depth;
 static uint32_t          lock_dier;
 static TaskHandle_t      rx_notify_task;
-static int               previous_temperature = 300;
+static volatile int      previous_temperature = 300;   /* written by ISR and task */
 static volatile uint8_t  recal_requested;
 static uint8_t           radio_previous_state;
 
@@ -451,10 +451,21 @@ static void tx_new_frame(uint8_t synchro)
     radio_stats.tx_frames++;
 }
 
+static void temperature_evaluate(int t);
+
 static void tx_to_rx_transition(void)
 {
     si_fifo_status(1);
     si_state = 0;
+
+    /* Temperature sample between TX and RX, when the chip is idle (original
+     * SI4463_TX_to_RX_transition). The request comes from the 30 s task tick. */
+    if (G_need_temperature_check) {
+        int t;
+        G_need_temperature_check = 0;
+        t = Radio_ReadTemperature();
+        if (t != 0xFFFF) { temperature_evaluate(t); }
+    }
 
     si_start_rx(channel_RX);
     si_rx_hop();
@@ -1078,34 +1089,61 @@ int Radio_ReadTemperature(void)
     return temperature;
 }
 
-/* Periodic (~30 s) temperature supervision, task context. Reconfigures the radio
- * (safe-apply: off -> configure -> restart) when the die temperature drifted > 14 degC. */
+/* Record a temperature sample and flag a recalibration on > 14 degC drift (any context). */
+static void temperature_evaluate(int t)
+{
+    G_temperature_SI4463 = (int16_t)t;
+    if (previous_temperature == 300) { previous_temperature = t; }
+    if ((t - previous_temperature) > 14 || (t - previous_temperature) < -14) {
+        recal_requested = 1;
+    }
+}
+
+/* Periodic (~30 s) temperature supervision, task context (original main loop +
+ * SI4463_periodic_temperature_check_2):
+ *  - normally only requests a sample; tx_to_rx_transition() takes it at the end of
+ *    the next TX burst, so SPI is never used while a frame may be arriving;
+ *  - FDD-up master: never transmits, so a TX->RX transition is simulated (prepa_TX_1
+ *    in 500 ms), which also re-tunes and re-arms the receiver;
+ *  - radio off, idle master (no frame for CONF_radio_timeout + 1 s), or a request that
+ *    no burst consumed during the last period: sample directly.
+ * A detected drift is handled here: off -> configure -> restart; reset if that fails. */
 void Radio_PeriodicTemperatureCheck(void)
 {
     int t = 0xFFFF;
 
-    if (CONF_radio.state_ON_OFF) {
-        /* Only sample while idling in RX so the ISR domain never races a command */
+    if (tx_test_in_progress) {
+        return;
+    }
+    if (!CONF_radio.state_ON_OFF) {
+        G_need_temperature_check = 0;
+        t = Radio_ReadTemperature();
+    } else if (is_TDMA_master && CONF_radio.master_FDD == 2) {
+        G_need_temperature_check = 1;
+        Radio_SchedulePrepaTx1(500000);
+    } else if (G_need_temperature_check ||
+               (is_TDMA_master &&
+                (uint32_t)(TIM2->CNT - last_rframe_seen) > (CONF_radio_timeout + 1000000U))) {
         Radio_Lock();
+        G_need_temperature_check = 0;
         if (si_state == 1U) { t = Radio_ReadTemperature(); }
         Radio_Unlock();
     } else {
-        t = Radio_ReadTemperature();
+        G_need_temperature_check = 1;
     }
     if (t != 0xFFFF) {
-        G_temperature_SI4463 = (int16_t)t;
-        if (previous_temperature == 300) { previous_temperature = t; }
-        if ((t - previous_temperature) > 14 || (t - previous_temperature) < -14) {
-            recal_requested = 1;
-        }
+        temperature_evaluate(t);
     }
+
     if (recal_requested) {
         recal_requested = 0;
-        previous_temperature = (t != 0xFFFF) ? t : previous_temperature;
-        printf("Radio: temperature drift, recalibrating (T=%d)\r\n", t);
+        previous_temperature = G_temperature_SI4463;
+        printf("Radio: temperature drift, recalibrating (T=%d)\r\n", (int)G_temperature_SI4463);
         Radio_OffIfNecessary(0);
         if (Radio_ConfigureAll() == 0) {
-            printf("Radio: recalibration failed\r\n");
+            printf("Radio: recalibration failed, resetting\r\n");
+            delay_ms(100);
+            NVIC_SystemReset();
         }
         Radio_RestartIfNecessary(0, 0, 0);
     }

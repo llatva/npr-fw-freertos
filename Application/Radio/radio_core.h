@@ -73,6 +73,7 @@ typedef struct {
     uint32_t tx_fifo_dropped;    /* producer rejected (FIFO full)           */
     uint32_t irq_count;
     uint32_t cts_timeouts;
+    uint32_t tx_slot_skipped;    /* client slot not armed: computed too late */
 } RadioStats_t;
 extern volatile RadioStats_t radio_stats;
 

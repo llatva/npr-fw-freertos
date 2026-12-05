@@ -17,6 +17,7 @@
 #include "radio_core.h"
 #include "fec_codec.h"
 #include "watchdog.h"
+#include "task_serial_cli.h"
 #include "main.h"
 #include <stdio.h>
 #include <string.h>
@@ -112,6 +113,19 @@ void TDMA_FddUpTopMeasure(void)
     RX_top_FDD_up_counter++;
 }
 
+/* Arm the client burst. A slot is always less than one TDMA frame ahead; a larger
+ * value means the deadline already passed and the 24-bit difference wrapped (it would
+ * fire ~16 s later, in someone else's slot), so the burst is skipped instead. */
+static int slave_arm_burst(uint32_t delay_us)
+{
+    if (delay_us >= CONF_TDMA_frame_duration) {
+        radio_stats.tx_slot_skipped++;
+        return 0;
+    }
+    Radio_SchedulePrepaTx1(delay_us);
+    return 1;
+}
+
 void TDMA_ByteRxInterp(uint8_t TDMA_byte, uint8_t client_ID_byte, uint8_t protocol, uint32_t RX_time)
 {
     uint8_t client_ID, uplink_buffer_size;
@@ -147,9 +161,10 @@ void TDMA_ByteRxInterp(uint8_t TDMA_byte, uint8_t client_ID_byte, uint8_t protoc
                 if ((TDMA_frame_nb & my_multiframe_mask) == (my_multiframe_ID & my_multiframe_mask)) {
                     loc_time = TIM2->CNT;
                     time_next_TX_slave = (RX_time + offset_time_TX_slave) & 0xFFFFFF;
-                    Radio_SchedulePrepaTx1((time_next_TX_slave - loc_time - CONF_delay_prepTX1_2_TX) & 0xFFFFFF);
-                    slave_alloc_RX_age++;
-                    slave_new_burst_tx_pending = 1;
+                    if (slave_arm_burst((time_next_TX_slave - loc_time - CONF_delay_prepTX1_2_TX) & 0xFFFFFF)) {
+                        slave_alloc_RX_age++;
+                        slave_new_burst_tx_pending = 1;
+                    }
                 }
             }
         }
@@ -168,9 +183,10 @@ void TDMA_SlaveTimeout(void)
             TDMA_frame_nb = (TDMA_frame_nb + 1) & 0x1F;
             if ((TDMA_frame_nb & my_multiframe_mask) == (my_multiframe_ID & my_multiframe_mask)) {
                 time_next_TX_slave = (TDMA_slave_last_master_top + CONF_TDMA_frame_duration + offset_time_TX_slave) & 0xFFFFFF;
-                Radio_SchedulePrepaTx1((time_next_TX_slave - loc_time - CONF_delay_prepTX1_2_TX) & 0xFFFFFF);
-                slave_alloc_RX_age++;
-                slave_new_burst_tx_pending = 1;
+                if (slave_arm_burst((time_next_TX_slave - loc_time - CONF_delay_prepTX1_2_TX) & 0xFFFFFF)) {
+                    slave_alloc_RX_age++;
+                    slave_new_burst_tx_pending = 1;
+                }
             }
         }
     }
@@ -425,13 +441,38 @@ void TDMATask_Init(void)
     TDMA_InitAll();
 }
 
+#define RADIO_BRINGUP_ATTEMPTS   3
+#define RADIO_BRINGUP_GRACE_MS   5000U
+
 static void radio_bringup(void)
 {
-    int ok = Radio_ConfigureAll();
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    int ok = 0;
+
+    for (int attempt = 1; attempt <= RADIO_BRINGUP_ATTEMPTS && !ok; attempt++) {
+        ok = Radio_ConfigureAll();
+        if (!ok) {
+            printf("ERROR: Si4463 initialization failed (attempt %d/%d)\r\n", attempt, RADIO_BRINGUP_ATTEMPTS);
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+    }
     if (ok) {
         printf("Si4463 configured successfully.\r\n");
     } else {
-        printf("ERROR: Si4463 initialization failed.\r\n");
+        /* As the original: reboot after 5 s unless someone is typing on the console,
+         * so a unit with a dead radio stays reachable for diagnosis. */
+        uint32_t rx_before = SerialCLI_RxByteCount();
+        printf("Rebooting in 5 s - press any key on the serial console to stay up.\r\n");
+        for (uint32_t ms = 0; ms < RADIO_BRINGUP_GRACE_MS; ms += 100U) {
+            Watchdog_TaskCheckin(self);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (SerialCLI_RxByteCount() == rx_before) {
+            printf("No console input: rebooting.\r\n");
+            vTaskDelay(pdMS_TO_TICKS(50));
+            NVIC_SystemReset();
+        }
+        printf("Console input seen: staying up with the radio not configured.\r\n");
     }
     TDMA_NULL_frame_init(70);
     if (CONF_radio.default_state_ON_OFF && ok) {

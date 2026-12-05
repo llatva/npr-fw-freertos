@@ -346,10 +346,7 @@ CLI_Status CLI_ProcessCommand(const char *cmd_line,
 **Stack Size**: 128 words (512 bytes)
 
 **Responsibilities**:
-- **Temperature Recalibration** (every 30 seconds):
-  - Call `SI4463_CheckTemperatureCalibration()`
-  - Log recalibration events when temperature drifts >10°C
-  - Ensures radio frequency accuracy over temperature changes
+- (Temperature recalibration moved to the TDMA task and radio core, see [Temperature Recalibration](#temperature-recalibration).)
 - **Stack Usage Monitoring**:
   - Check stack high-water marks for all tasks
   - Log warnings if any task approaches stack overflow
@@ -781,12 +778,17 @@ one per modulation 20/11/21/12/22/13/23/14/24 — the 2 m tables are present but
 
 **Socket Configuration**:
 
-| Socket | Protocol | Port | Purpose                          |
-|--------|----------|------|----------------------------------|
-| 0      | RAW      | -    | ARP (Ethernet Type 0x0806)       |
-| 1      | TCP      | 23   | Telnet console                   |
-| 3      | UDP      | 67   | DHCP server                      |
-| 5      | UDP      | 161  | SNMP agent                       |
+| Socket | Protocol | Port | Purpose                          | RX / TX buffer |
+|--------|----------|------|----------------------------------|----------------|
+| 0      | MACRAW   | -    | LAN bridge (ARP, IPv4)           | 8 / 4 KB       |
+| 1      | TCP      | 23   | Telnet console                   | 2 / 2 KB       |
+| 2      | -        | -    | unused (RTP in the original)     | 0 / 0          |
+| 3      | UDP      | 67   | DHCP server                      | 2 / 2 KB       |
+| 4      | UDP      | 6718 | FDD up -> `master_down_IP`:6716  | 0 / 2 KB       |
+| 5      | UDP      | 161  | SNMP agent                       | 2 / 2 KB       |
+| 6, 7   | -        | -    | unused                           | 0 / 0          |
+
+All buffer sizes are written before any socket is opened (`W5500_ConfigureAppSockets`); the chip packs them in socket order into 16 KB RX + 16 KB TX. MAC/IP/netmask/gateway are written first by `DHCPARPTask_ApplyNetworkConfig()` when the Ethernet task starts. The gateway register holds the default route only on a master with `telnet_routed` on (otherwise 0), as in the original. A change of an already programmed IP/netmask bounces the PHY for 2 s; the PHY runs auto-negotiation (the original forced 10 Mb full duplex).
 
 **Polling Loop** (in Ethernet Task):
 ```c
@@ -869,21 +871,13 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName) {
 
 ### Temperature Recalibration
 
-**Purpose**: Maintain radio frequency accuracy over temperature changes
+**Purpose**: Keep the Si4463 synthesizer calibrated over temperature (port of `SI4463_periodic_temperature_check` / `_check_2`).
 
-**Implementation**: Monitor task (every 30 seconds)
-
-**Function**:
-```c
-void SI4463_CheckTemperatureCalibration(SI4463_Handle *hsi4463);
-// Reads current temperature from SI4463 internal sensor
-// Compares to last calibration temperature
-// If drift > 10°C: Trigger recalibration (re-apply frequency settings)
-```
-
-**Threshold**: `SI4463_TEMP_RECAL_THRESHOLD = 10°C`
-
----
+**Implementation** (v1.11.2, `radio_core.c`): the TDMA housekeeping task calls `Radio_PeriodicTemperatureCheck()` every 30 s.
+- Normal operation: it sets `G_need_temperature_check`; `tx_to_rx_transition()` (ISR domain) reads the temperature at the end of the next TX burst, when the chip is idle, as the original did. SPI is never used while a frame may be arriving.
+- FDD-up master (never transmits): `prepa_TX_1` is scheduled in 500 ms to simulate a TX->RX transition, which also re-tunes and re-arms the receiver.
+- Radio off, idle master (no frame for `CONF_radio_timeout` + 1 s), or a request no burst consumed in the last period: read directly (under `Radio_Lock()` if the radio is on).
+- Drift > 14 degC: the task recalibrates (radio off -> `Radio_ConfigureAll()` -> restart). If that fails, the unit resets (`NVIC_SystemReset`), as in the original.
 
 ### FEC Error Tracking
 
@@ -964,6 +958,7 @@ LDFLAGS += -Wl,--gc-sections -Wl,-Map=build/NPR70_FreeRTOS.map
 - **Serial CLI**: USART2 RX via `HAL_UART_Receive_IT` into a 256-byte ring (IRQ priority 6), the CLI task waits on a task notification.
 - **SNMP/DHCP**: `W5500_ReadUDP()` consumes whole datagrams; SNMP parser validates every TLV against the received length; DHCP polled every 100 ms.
 - **FDD up master**: `Eth_FddUpSendRaw()` sends each raw frame from socket 4 to `CONF_master_down_IP`.
+- **v1.11.2**: Si4463 bring-up retries 3 times, then reboots after 5 s unless the serial console saw input. Client bursts whose slot time already passed are skipped (`radio diag`: late slots skipped). The radio->LAN ARP hold buffer expires after 1 s.
 
 ### Persistent configuration (v1.10.0)
 
