@@ -173,6 +173,15 @@ config_backup/
 *_generated.c
 *_generated.h
 
+# Bootloader build artifacts
+bootloader/*.o
+bootloader/*.d
+bootloader/*.elf
+bootloader/*.bin
+bootloader/*.hex
+bootloader/*.map
+bootloader/*.lst
+
 ###############################################################################
 # Python (if using Python scripts for build automation)
 ###############################################################################
