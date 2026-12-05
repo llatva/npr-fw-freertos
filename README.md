@@ -192,6 +192,14 @@ make flash
 
 ## Configuration
 
+### Persistent configuration (v1.10.0)
+
+- Stored in flash pages 126 (main) and 127 (backup): 268-byte `FlashConfig_t` with magic/version/CRC32. The linker script ends the application region at `0x0803F000` and reserves both pages.
+- `CONFIG_VERSION` 2 adds `is_master`, `mac_ls_bytes`, `telnet_last_active`, `transmission_method` (carved out of the old `reserved` area, so v1 images still verify; they are migrated and re-saved on first boot).
+- **MAC**: `4E:46:50:52:xx:xx`; the last two bytes are derived once from the chip's unique ID and persisted, so units never share a MAC.
+- Boot sequence: load → validate (modulation, frequency, network ID) → radio state OFF → client state 1 / ID `0x7E`, or master state 2 → the housekeeping task configures the Si4463 and switches it on if `radio_on_at_start`.
+- `save`: refused without a callsign; the radio is stopped around the flash erase/program (~50 ms, instruction fetch stalls) and restarted afterwards.
+
 ### Default Settings
 - **Frequency**: 437.000 MHz (configurable 420-450 MHz)
 - **Network ID**: 0 (configurable 0-15)
@@ -591,6 +599,16 @@ FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 We conducted a deep security execution review (`REVIEW.md`). The firmware correctly patches the following hardware/memory optimizations: internally resizing packets avoiding Ethernet packet 1500-byte truncations; enforcing the Memory Map alias rules ensuring that `_estack` doesn't bleed into `SRAM2`; and creating ISR deadlock-proof `syscalls` handlers.
 Enjoy a safer Boot sequence!
 
+### 2026-12-05: v1.10.0 - Ethernet bridging and config/identity (REVIEW-OPUS.md work-order items 3 and 4)
+- **Ethernet task = port of `Eth_IPv4.cpp`**: MACRAW frames are read one at a time (2-byte W5500 length prefix honoured, read pointer always advanced by the exact frame length, oversize/corrupt frames dropped without desync); up to 8 frames per 1 ms loop. ARP/IPv4 are parsed at the right frame offsets (the old code was off by 2, so neither ARP proxy nor IPv4→radio ever matched)
+- **`IPv4_to_radio` / `IPv4_from_radio` ported**: radio→LAN packets get a real Ethernet header (source MAC, ethertype, MAC from the ARP/DHCP table), are held for one ARP round trip on a miss and released by the ARP reply, are routed to the LAN/default gateway, or forwarded to another radio client (master); length fields are validated before use
+- **One ARP module** (`task_dhcp_arp.c`): proxy ARP, ARP learning, ARP client requests and the age-based resolver (`lookfor_MAC_from_IP`); the dead duplicate and the extra `SEND` command are gone. DHCP/ARP table back to 32 entries; ageing uses the original 2-stage timeout
+- **Config v2** (`config_flash.c`, v1 images are still read and migrated): `is_master`, `telnet_last_active`, `transmission_method` and the MAC LS bytes are now persisted. MAC LS bytes come from a hash of the 96-bit chip UID on first boot (unique per board, stored in flash) instead of the fixed `4E:46:50:52:00:01`
+- Original post-load rules: modulation validation (fallback 24), frequency range check, network ID 0-15, DHCP range from `radio_IP_start`/`size_requested`, client starts in state 1 with ID `0x7E` (master state 2); the radio always starts OFF in the flash image and is switched on by the housekeeping task if `radio_on_at_start`
+- `save` refuses an empty callsign (as the original); flash save stops the radio around the erase/program (instruction fetch stalls) and no longer masks all interrupts; serialised with `xConfigMutex`
+- Linker: application FLASH ends at 0x0803F000 and both config pages (126/127) are reserved, so image growth can never overlap or be erased by a config save (app region 244 KB)
+- Ethernet task stack 224 words
+
 ### 2026-12-05: v1.9.0 - Radio core (REVIEW-OPUS.md work-order item 2)
 - **New `Application/Radio/radio_core.c`**: ISR-driven port of `SI4463.cpp` - RX_IT/HW_TX_IT, `prepa_TX_1/2`, `decide_new_TX_or_not`, TX↔RX transitions, mbed `Timeout`s mapped to TIM2 compare channels, EXTI3 + TIM2 at priority 5, SPI1 owned by the ISR domain (direct register access)
 - Si4463 bring-up: SDN sequence, per-modulation register tables + TDMA/preamble constants, sync word from network ID, PA power, frequency/VCO hop commands, FDD trigger pin; `Radio_On/Off/TxTest`, safe-apply reconfiguration from the CLI; 30 s temperature supervision with off→configure→restart recalibration
@@ -600,7 +618,7 @@ Enjoy a safer Boot sequence!
 - Signaling: TX frames built in the original `[timer][len][TDMA][FEC]` format, signaling TX/RX serialised by a mutex, period re-read each cycle (set by the modulation)
 - Removed: `xRadioISRQueue`, `xRadioTxQueue`, `si4463_driver.c` (moved to `Application/archive/`), monitor-task temperature code (now in the TDMA housekeeping task)
 - HAL tick priority 4, TIM2 IRQ priority 5
-- **Not hardware-validated yet** (no radio hardware in this session): build and host-side FEC round-trip test only. Open: FDD-up UDP forwarding hook (`Eth_FddUpSendRaw`), `RADIO_ADDR_TABLE_SIZE` still 4, external-SRAM TX spill, Ethernet/MACRAW fixes (item 3)
+- **Not hardware-validated yet** (no radio hardware in this session): build and host-side FEC round-trip test only. Open: FDD-up UDP forwarding hook (`Eth_FddUpSendRaw`), `RADIO_ADDR_TABLE_SIZE` still 4, external-SRAM TX spill, ~~Ethernet/MACRAW fixes (item 3)~~ (done in v1.10.0)
 
 ### 2026-12-05: v1.8.2 - Bring-up fixes from REVIEW-OPUS.md (work-order item 1)
 - HAL tick moved to TIM6 (SysTick left to FreeRTOS); `HAL_Delay`/UART timeouts work

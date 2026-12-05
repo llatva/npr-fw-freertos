@@ -347,7 +347,7 @@ int main(void)
   }
   
   /* Combined Ethernet task (RX+TX) */
-  if (xTaskCreate(vEthernetTask, "Ethernet", 180, NULL, PRIORITY_ETH_RX, &xEthernetTask) != pdPASS) {
+  if (xTaskCreate(vEthernetTask, "Ethernet", 224, NULL, PRIORITY_ETH_RX, &xEthernetTask) != pdPASS) {
     printf("FATAL: Failed to create Ethernet task!\r\n");
     Error_Handler();
   }

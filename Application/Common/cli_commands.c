@@ -1074,9 +1074,11 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
     }
     /* Command: save */
     else if (strcmp(cmd_str, "save") == 0) {
-        HAL_StatusTypeDef status = Config_Flash_Save();
-        
-        if (status == HAL_OK) {
+        /* As in the original: refuse to persist a config without a callsign */
+        if (CONF_radio_my_callsign[2] == 0) {
+            strcpy((char *)tx_data, "ERROR: Unable to save, callsign is missing. "
+                                    "Please configure your radio and retry.\r\n");
+        } else if (Config_Flash_Save() == HAL_OK) {
             strcpy((char *)tx_data, "Configuration saved to flash successfully.\r\n");
         } else {
             strcpy((char *)tx_data, "ERROR: Failed to save configuration to flash!\r\n");

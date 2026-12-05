@@ -223,6 +223,7 @@ extern int16_t CONF_freq_shift;             /* Frequency shift in kHz */
 extern uint8_t CONF_radio_PA_PWR;           /* RF power (0-127) */
 extern uint32_t CONF_master_down_IP;        /* Master FDD down IP address */
 extern uint8_t CONF_modem_MAC[6];           /* Modem MAC address (default NFPR:xx:xx) */
+extern uint8_t CONF_transmission_method;    /* Persisted for compatibility with the original config */
 
 /* Downlink signal quality */
 extern volatile uint8_t downlink_RSSI;

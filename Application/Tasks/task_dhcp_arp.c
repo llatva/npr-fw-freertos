@@ -57,14 +57,13 @@ static W5500_Context_t *pw5500 = NULL;
 extern SemaphoreHandle_t xSPI3Mutex;
 
 /* Private function prototypes -----------------------------------------------*/
-static int CompareIP(uint8_t *IP1, uint8_t *IP2);
 static int CompareMAC(uint8_t *MAC1, uint8_t *MAC2);
 static void DHCPRelease(uint8_t *client_MAC);
 static int LookforFreeLANIP(uint8_t *client_MAC, uint8_t *requested_IP, 
                             uint8_t *proposed_IP, int req_type);
 static void DHCPServer(void);
-static void ARPProxy(uint8_t *ARP_req_packet, int size);
-static void ARPRXPacketTreatment(uint8_t *ARP_RX_packet, int size);
+static void ARPProxy(const uint8_t *frame);
+static void ARPClientAnswerTreatment(const uint8_t *frame);
 static void DHCPARPPeriodicFreeTable(void);
 
 /* Helper functions ----------------------------------------------------------*/
@@ -87,18 +86,6 @@ static void IP_int2char(uint32_t ip, uint8_t *ip_bytes) {
     ip_bytes[1] = (ip >> 16) & 0xFF;
     ip_bytes[2] = (ip >> 8) & 0xFF;
     ip_bytes[3] = ip & 0xFF;
-}
-
-/**
- * @brief Compare two IP addresses
- */
-static int CompareIP(uint8_t *IP1, uint8_t *IP2) {
-    for (int i = 0; i < 4; i++) {
-        if (IP1[i] != IP2[i]) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 /**
@@ -218,21 +205,45 @@ void DHCP_ResetTable(void) {
 }
 
 /**
- * @brief Look for MAC address from IP address
+ * @brief Resolve an IPv4 address to a MAC (port of lookfor_MAC_from_IP()).
+ * @note  With the DHCP server active on a client the DHCP leases are authoritative.
+ *        Otherwise the ARP cache is used: fresh entries (< timeout/2) are returned
+ *        directly, older ones are returned but refreshed with an ARP request, and a
+ *        miss triggers an ARP request and returns 0 (caller holds the frame, see
+ *        Eth_FlushTempBuffer()). Must be called from the Ethernet task (socket 0 owner).
  */
 int DHCP_ARP_LookforMACFromIP(uint8_t *MAC_out, uint32_t IP_addr) {
     int found = 0;
-    
+    int need_request = 0;
+    int dhcp_mode = (LAN_conf_applied.DHCP_server_active == 1) && !is_TDMA_master;
+    uint32_t now = GetMicrosecondTimer();
+
     taskENTER_CRITICAL();
     for (int i = 0; i < DHCP_ARP_TABLE_SIZE; i++) {
-        if ((dhcp_arp_table[i].IP == IP_addr) && (dhcp_arp_table[i].status == 2)) {
+        uint8_t st = dhcp_arp_table[i].status;
+        if (dhcp_arp_table[i].IP != IP_addr) continue;
+        if (dhcp_mode) {
+            if (st != 2) continue;
             memcpy(MAC_out, dhcp_arp_table[i].MAC, 6);
             found = 1;
-            break;
+        } else if (st == 2 || st == 3) {
+            uint32_t age_s = (now - dhcp_arp_table[i].timestamp) / 1000000UL;
+            if (age_s < DHCP_ARP_TIMEOUT) {
+                memcpy(MAC_out, dhcp_arp_table[i].MAC, 6);
+                found = 1;
+                if (age_s >= DHCP_ARP_TIMEOUT / 2) need_request = 1;   /* refresh */
+            } else {
+                found = 0;
+                need_request = 1;
+            }
         }
     }
+    if (!dhcp_mode && !found) need_request = 1;
     taskEXIT_CRITICAL();
-    
+
+    if (need_request) {
+        ARP_ClientRequest(IP_addr);
+    }
     return found;
 }
 
@@ -638,149 +649,127 @@ static void DHCPServer(void) {
     }
 }
 
-/**
- * @brief ARP proxy function
- * 
- * Answers ARP requests for IPs in the radio range to enable transparent
- * routing between Ethernet and radio. The modem responds with its own MAC
- * address for all radio client IPs.
- */
-static void ARPProxy(uint8_t *ARP_req_packet, int size) {
-    static uint8_t ARP_reply[60] PLACE_IN_SRAM2;
-    uint8_t target_IP[4];
-    uint8_t sender_IP[4];
-    uint8_t sender_MAC[6];
-    uint32_t target_IP_int;
-    int is_in_range = 0;
-    
-    if (size < 28) {
-        return;  /* Invalid ARP packet */
+/* ---- ARP (port of DHCP_ARP.cpp ARP_proxy / ARP_client_request / ARP_client_answer_treatment)
+ * All ARP frames are complete Ethernet frames sent on the MACRAW socket by the Ethernet
+ * task. Offsets are frame-relative: ptype [16..17], opcode [20..21], sender MAC [22],
+ * sender IP [28], target MAC [32], target IP [38]. */
+
+/** Proxy-ARP: answer for IPs that live on the other side of the radio link. */
+static void ARPProxy(const uint8_t *frame) {
+    uint32_t client_IP    = IP_char2int((uint8_t *)frame + 28);   /* request sender */
+    uint32_t requested_IP = IP_char2int((uint8_t *)frame + 38);   /* request target */
+    int answer_needed = 0;
+    uint8_t reply[42];
+
+    if (requested_IP == LAN_conf_applied.LAN_modem_IP) {
+        return;                                    /* only answer for non-modem IPs */
     }
-    
-    /* Check if this is an ARP request (opcode = 1) */
-    if (ARP_req_packet[6] != 0x00 || ARP_req_packet[7] != 0x01) {
-        return;
-    }
-    
-    /* Extract sender MAC and IP */
-    memcpy(sender_MAC, ARP_req_packet + 8, 6);
-    memcpy(sender_IP, ARP_req_packet + 14, 4);
-    
-    /* Extract target IP */
-    memcpy(target_IP, ARP_req_packet + 24, 4);
-    target_IP_int = IP_char2int(target_IP);
-    
-    /* Check if target IP is in DHCP range or radio client range */
-    if ((target_IP_int >= LAN_conf_applied.DHCP_range_start) && 
-        (target_IP_int < (LAN_conf_applied.DHCP_range_start + LAN_conf_applied.DHCP_range_size))) {
-        is_in_range = 1;
-    }
-    
-    /* Check if target IP is allocated in DHCP table */
-    taskENTER_CRITICAL();
-    for (int i = 0; i < DHCP_ARP_TABLE_SIZE; i++) {
-        if ((dhcp_arp_table[i].IP == target_IP_int) && (dhcp_arp_table[i].status == 2)) {
-            is_in_range = 1;
-            break;
+    if (is_TDMA_master) {
+        /* Master (and FDD down) answers for every IP in the radio range */
+        if ((requested_IP >= CONF_radio_IP_start) &&
+            (requested_IP < (CONF_radio_IP_start + CONF_radio_IP_size))) {
+            answer_needed = 1;
         }
+    } else {
+        /* Client answers for IPs inside the subnet that are not in its own range */
+        int in_subnet = (requested_IP & LAN_conf_applied.LAN_subnet_mask) ==
+                        (LAN_conf_applied.LAN_modem_IP & LAN_conf_applied.LAN_subnet_mask);
+        int in_client = (requested_IP >= LAN_conf_applied.DHCP_range_start) &&
+                        (requested_IP < (LAN_conf_applied.DHCP_range_start +
+                                         LAN_conf_applied.DHCP_range_size));
+        if (in_subnet && !in_client) answer_needed = 1;
     }
-    taskEXIT_CRITICAL();
-    
-    if (!is_in_range) {
-        return;  /* Not our IP range */
+    if (!answer_needed) return;
+
+    memcpy(reply + 0, frame + 22, 6);              /* dest MAC = requester */
+    memcpy(reply + 6, CONF_modem_MAC, 6);          /* src MAC  = modem */
+    reply[12] = 0x08; reply[13] = 0x06;            /* ARP */
+    reply[14] = 0x00; reply[15] = 0x01;            /* HW type Ethernet */
+    reply[16] = 0x08; reply[17] = 0x00;            /* IPv4 */
+    reply[18] = 0x06; reply[19] = 0x04;
+    reply[20] = 0x00; reply[21] = 0x02;            /* reply */
+    memcpy(reply + 22, CONF_modem_MAC, 6);         /* sender MAC = modem */
+    IP_int2char(requested_IP, reply + 28);         /* sender IP  = proxied IP */
+    memcpy(reply + 32, frame + 22, 6);             /* target MAC = requester */
+    IP_int2char(client_IP, reply + 38);
+
+    if (Eth_SendRawFrame(reply, sizeof(reply)) == 0) {
+        taskENTER_CRITICAL();
+        stats.arp_replies++;
+        taskEXIT_CRITICAL();
     }
-    
-    /* Build ARP reply */
-    /* Hardware type (Ethernet) */
-    ARP_reply[0] = 0x00;
-    ARP_reply[1] = 0x01;
-    
-    /* Protocol type (IPv4) */
-    ARP_reply[2] = 0x08;
-    ARP_reply[3] = 0x00;
-    
-    /* Hardware size (6 bytes) */
-    ARP_reply[4] = 0x06;
-    
-    /* Protocol size (4 bytes) */
-    ARP_reply[5] = 0x04;
-    
-    /* Opcode (ARP reply = 2) */
-    ARP_reply[6] = 0x00;
-    ARP_reply[7] = 0x02;
-    
-    /* Sender MAC (our modem MAC) */
-    memcpy(ARP_reply + 8, CONF_modem_MAC, 6);
-    
-    /* Sender IP (target IP from request - we're proxying) */
-    memcpy(ARP_reply + 14, target_IP, 4);
-    
-    /* Target MAC (original sender MAC) */
-    memcpy(ARP_reply + 18, sender_MAC, 6);
-    
-    /* Target IP (original sender IP) */
-    memcpy(ARP_reply + 24, sender_IP, 4);
-    
-    /* Pad to minimum size */
-    memset(ARP_reply + 28, 0, 18);
-    
-    /* Send ARP reply via W5500 (would need RAW socket implementation) */
-    /* TODO: W5500_SendRAW() or use socket 5 in MACRAW mode */
-    /* For now, just count the proxied request */
-    
-    taskENTER_CRITICAL();
-    stats.arp_replies++;
-    taskEXIT_CRITICAL();
+}
+
+/** Ask the LAN who owns IP_requested (we are the sender). */
+void ARP_ClientRequest(uint32_t IP_requested) {
+    uint8_t pkt[42];
+
+    memset(pkt, 0xFF, 6);                          /* broadcast */
+    memcpy(pkt + 6, CONF_modem_MAC, 6);
+    pkt[12] = 0x08; pkt[13] = 0x06;
+    pkt[14] = 0x00; pkt[15] = 0x01;
+    pkt[16] = 0x08; pkt[17] = 0x00;
+    pkt[18] = 0x06; pkt[19] = 0x04;
+    pkt[20] = 0x00; pkt[21] = 0x01;                /* request */
+    memcpy(pkt + 22, CONF_modem_MAC, 6);
+    IP_int2char(LAN_conf_applied.LAN_modem_IP, pkt + 28);
+    memset(pkt + 32, 0, 6);
+    IP_int2char(IP_requested, pkt + 38);
+    (void)Eth_SendRawFrame(pkt, sizeof(pkt));
+}
+
+/** Learn the sender of an ARP reply addressed to us, then release a held frame. */
+static void ARPClientAnswerTreatment(const uint8_t *frame) {
+    uint32_t sender_IP = IP_char2int((uint8_t *)frame + 28);
+    uint32_t target_IP = IP_char2int((uint8_t *)frame + 38);
+    const uint8_t *sender_MAC = frame + 22;
+
+    if (target_IP == LAN_conf_applied.LAN_modem_IP) {
+        int idx = -1;
+        taskENTER_CRITICAL();
+        for (int i = 0; i < DHCP_ARP_TABLE_SIZE; i++) {
+            if (dhcp_arp_table[i].IP == sender_IP && dhcp_arp_table[i].status != 0) idx = i;
+        }
+        if (idx < 0) {
+            for (int i = DHCP_ARP_TABLE_SIZE - 1; i >= 0; i--) {
+                if (dhcp_arp_table[i].status == 0) idx = i;
+            }
+        }
+        if (idx >= 0) {
+            memcpy(dhcp_arp_table[idx].MAC, sender_MAC, 6);
+            dhcp_arp_table[idx].IP = sender_IP;
+            dhcp_arp_table[idx].status = 2;
+            dhcp_arp_table[idx].timestamp = GetMicrosecondTimer();
+            stats.arp_learned++;
+        }
+        taskEXIT_CRITICAL();
+    }
+    Eth_FlushTempBuffer(sender_IP);
 }
 
 /**
- * @brief ARP packet treatment
- * 
- * Process received ARP packets and update ARP table with sender's MAC/IP mapping
+ * @brief Entry point for ARP frames received on the MACRAW socket
+ * @param frame Complete Ethernet frame (header included, MACRAW length prefix removed)
  */
-static void ARPRXPacketTreatment(uint8_t *ARP_RX_packet, int size) {
-    uint8_t sender_MAC[6];
-    uint8_t sender_IP[4];
-    uint32_t sender_IP_int;
-    int found_entry = -1;
-    int free_entry = -1;
-    
-    if (size < 28) {
-        return;  /* Invalid ARP packet */
-    }
-    
-    /* Extract sender MAC and IP */
-    memcpy(sender_MAC, ARP_RX_packet + 8, 6);
-    memcpy(sender_IP, ARP_RX_packet + 14, 4);
-    sender_IP_int = IP_char2int(sender_IP);
-    
-    /* Update or add entry to ARP table */
-    taskENTER_CRITICAL();
-    
-    /* Look for existing entry or free slot */
-    for (int i = 0; i < DHCP_ARP_TABLE_SIZE; i++) {
-        if (CompareMAC(dhcp_arp_table[i].MAC, sender_MAC) && dhcp_arp_table[i].status != 0) {
-            found_entry = i;
-            break;
+void ARP_RxPacketTreatment(const uint8_t *frame, int size) {
+    uint16_t ptype, opcode;
+
+    if (size < 42) return;
+    ptype  = (uint16_t)((frame[16] << 8) | frame[17]);
+    opcode = (uint16_t)((frame[20] << 8) | frame[21]);
+    if (ptype != 0x0800) return;
+
+    if (opcode == 0x0001) {                        /* request */
+        if (IP_char2int((uint8_t *)frame + 28) != IP_char2int((uint8_t *)frame + 38)) {
+            taskENTER_CRITICAL(); stats.arp_requests++; taskEXIT_CRITICAL();
+            ARPProxy(frame);                       /* gratuitous ARP is ignored */
         }
-        if (dhcp_arp_table[i].status == 0 && free_entry == -1) {
-            free_entry = i;
+    } else if (opcode == 0x0002) {                 /* reply */
+        /* Only learn when we are not a DHCP server (the DHCP table is authoritative) */
+        if (LAN_conf_applied.DHCP_server_active == 0 || is_TDMA_master) {
+            ARPClientAnswerTreatment(frame);
         }
     }
-    
-    /* Update existing or create new entry */
-    if (found_entry != -1) {
-        dhcp_arp_table[found_entry].IP = sender_IP_int;
-        dhcp_arp_table[found_entry].timestamp = GetMicrosecondTimer();
-    } else if (free_entry != -1) {
-        memcpy(dhcp_arp_table[free_entry].MAC, sender_MAC, 6);
-        dhcp_arp_table[free_entry].IP = sender_IP_int;
-        dhcp_arp_table[free_entry].status = 2;  /* Valid */
-        dhcp_arp_table[free_entry].timestamp = GetMicrosecondTimer();
-        stats.arp_learned++;
-    }
-    
-    taskEXIT_CRITICAL();
 }
 
 /**
@@ -793,11 +782,14 @@ static void DHCPARPPeriodicFreeTable(void) {
     
     taskENTER_CRITICAL();
     for (int i = 0; i < DHCP_ARP_TABLE_SIZE; i++) {
-        if (dhcp_arp_table[i].status == 2) {
-            if ((current_time - dhcp_arp_table[i].timestamp) > timeout_us) {
-                dhcp_arp_table[i].status = 0;
-                freed++;
-            }
+        uint32_t age = current_time - dhcp_arp_table[i].timestamp;
+        if (dhcp_arp_table[i].status == 2 && age > timeout_us) {
+            dhcp_arp_table[i].status = 3;           /* timeout stage 1 (as in the original) */
+            freed++;
+        } else if (dhcp_arp_table[i].status == 3 && age > 2U * timeout_us && age < 0x80000000UL) {
+            /* The 32-bit µs age wraps after ~71 min; drop stale entries well before that
+             * so a wrapped age can never make an old MAC look fresh again. */
+            dhcp_arp_table[i].status = 0;
         }
     }
     

@@ -218,34 +218,23 @@ temperature check/recalibration. It checks in with the watchdog.
 
 #### 4. Ethernet Task (Priority 4) — `task_ethernet.c`
 
-**Purpose**: Combined Ethernet RX/TX with IPv4 routing, segmentation, and FDD downlink injection.
+**Purpose**: Single owner of W5500 socket 0 (MACRAW). Port of `Eth_IPv4.cpp`: LAN↔radio IPv4 bridging, ARP, FDD downlink injection.
 
-**Stack Size**: 200 words (800 bytes)
+**Stack Size**: 224 words
 
-**Responsibilities**:
-- **RX Path**:
-  - Poll W5500 sockets for incoming packets
-  - Handle raw Ethernet frames (ARP)
-  - Route IPv4 packets to radio via segmentation
-  - **FDD Downlink** (v1.8): Detect UDP port 6716, inject into RX FIFO
-- **TX Path**:
-  - Receive reassembled IPv4 packets from xEthernetTxQueue
-  - Send to W5500 with proper socket and Ethernet framing
-- **Segmentation** (IPv4 → Radio):
-  - Split IPv4 packets into 252-byte segments
-  - Generate segmenter byte: `pkt_counter[4] | last_flag[1] | reserved[1] | seg_counter[3]`
-  - Queue segments to xRadioTxQueue for transmission
-  - FEC encoding applied by Radio task
-- **FDD Downlink Injection** (v1.8):
-  - Detect UDP packets to modem IP on port 6716 (in master FDD mode)
-  - Extract UDP payload containing raw radio packet data
-  - Inject into RX FIFO via `RX_FIFO_Write()`
-  - Notify radio task via xRadioISRQueue for processing
-  - Enables frequency-division duplex operation
-- **ARP Proxy**:
-  - Respond to ARP requests for radio client IPs
-  - Learn ARP mappings from incoming packets
-  - Maintain ARP table for transparent bridging
+**Responsibilities** (v1.10.0):
+- **LAN → radio**: `Eth_ReceiveFrame()` reads one MACRAW frame at a time (the 2-byte length prefix includes itself; the RX read pointer is always advanced by exactly that length). ARP frames go to the ARP module, IPv4 frames to `IPv4_to_radio()`:
+  - frames not addressed to the modem MAC are ignored (no broadcast/multicast bridging)
+  - master: destination in the radio IP range → `lookfor_client_ID_from_IP()` → `Radio_SegmentAndPush()`
+  - client: inside subnet but outside own range, or outside subnet with default route → to the master (`my_radio_client_ID`), only when connected (state 2)
+  - **FDD downlink**: UDP/6716 to the modem IP on an FDD-down master → `Radio_InjectRawFrame()`
+- **radio → LAN**: the radio task posts reassembled IPv4 packets (14 bytes header space + datagram) to `xEthernetTxQueue`; `IPv4_from_radio()` routes them:
+  - master: LAN IP (inside subnet, outside radio range) or default gateway → Ethernet; radio-range IP → forwarded to another client (hairpin)
+  - client: destination in own DHCP range → Ethernet
+  - Ethernet delivery fills source MAC/ethertype and resolves the destination MAC with `DHCP_ARP_LookforMACFromIP()`; on a miss one packet is parked in `temp_Eth_buffer` and an ARP request is sent; the ARP reply (`ARPClientAnswerTreatment` → `Eth_FlushTempBuffer`) releases it
+  - the IPv4 total-length field is validated against the received size before it is used
+- **ARP module** (`task_dhcp_arp.c`, called from this task): proxy ARP (master answers for the radio range, client for in-subnet addresses outside its range, gratuitous ARP ignored), learning from replies, `ARP_ClientRequest()`, ageing (2-stage timeout: status 2 → 3 → 0). The 32-entry table is shared with the DHCP server (critical sections protect it)
+- `Eth_SendRawFrame()` waits up to ~10 ms for W5500 TX space; `W5500_SendData()` already issues SEND
 
 **Protocol Byte Assignment**:
 - `0x02`: IPv4 data packets
@@ -966,6 +955,14 @@ LDFLAGS += -Wl,--gc-sections -Wl,-Map=build/NPR70_FreeRTOS.map
 ### Radio Configuration
 
 **File**: `Application/Radio/SI4463_config/SI4463_config_XX.h`
+
+### Persistent configuration (v1.10.0)
+
+- Stored in flash pages 126 (main) and 127 (backup): 268-byte `FlashConfig_t` with magic/version/CRC32. The linker script ends the application region at `0x0803F000` and reserves both pages.
+- `CONFIG_VERSION` 2 adds `is_master`, `mac_ls_bytes`, `telnet_last_active`, `transmission_method` (carved out of the old `reserved` area, so v1 images still verify; they are migrated and re-saved on first boot).
+- **MAC**: `4E:46:50:52:xx:xx`; the last two bytes are derived once from the chip's unique ID and persisted, so units never share a MAC.
+- Boot sequence: load → validate (modulation, frequency, network ID) → radio state OFF → client state 1 / ID `0x7E`, or master state 2 → the housekeeping task configures the Si4463 and switches it on if `radio_on_at_start`.
+- `save`: refused without a callsign; the radio is stopped around the flash erase/program (~50 ms, instruction fetch stalls) and restarted afterwards.
 
 **Default Settings**:
 ```c

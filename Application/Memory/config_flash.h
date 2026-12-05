@@ -30,7 +30,9 @@ extern "C" {
  * - Total: 256KB (0x08000000 - 0x0803FFFF)
  * - Page size: 2KB (2048 bytes)
  * - Total pages: 128 (0-127)
- * - We use last 2 pages for config (pages 126-127)
+ * - We use last 2 pages for config (pages 126-127). The linker script ends the
+ *   application FLASH region at 0x0803F000 and reserves both pages as CONFIG, so a
+ *   growing image can never overlap (or be erased by) a config save.
  */
 #ifndef FLASH_PAGE_SIZE
  #define FLASH_PAGE_SIZE         2048
@@ -42,7 +44,8 @@ extern "C" {
 
 /* Magic number to verify valid configuration */
 #define CONFIG_MAGIC_NUMBER     0x4E505237  /* "NPR7" */
-#define CONFIG_VERSION          1
+#define CONFIG_VERSION          2           /* v2: is_master, MAC LS bytes, telnet_last_active, transmission_method */
+#define CONFIG_VERSION_MIN      1           /* v1 images are layout-compatible (new fields live in 'reserved') */
 
 /* Exported types ------------------------------------------------------------*/
 
@@ -102,8 +105,14 @@ typedef struct __attribute__((packed)) {
     int32_t signaling_period;           /* Signaling period in seconds */
     uint32_t radio_timeout_small;       /* Radio timeout in microseconds */
     
-    /* Padding to ensure alignment */
-    uint8_t reserved[64];               /* Reserved for future use */
+    /* v2 additions (carved out of the former 'reserved' area, so v1 images stay readable;
+     * for a v1 image these bytes are undefined and must be ignored) */
+    uint8_t  is_master;                 /* TDMA master (1) / client (0) */
+    uint16_t mac_ls_bytes;              /* LS 16 bits of the modem MAC (0 = not yet assigned) */
+    uint8_t  telnet_last_active;
+    uint8_t  transmission_method;
+
+    uint8_t reserved[59];               /* Reserved for future use */
     
 } FlashConfig_t;
 

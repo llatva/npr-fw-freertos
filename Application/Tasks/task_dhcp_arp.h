@@ -26,7 +26,7 @@ extern "C" {
 /* Exported constants --------------------------------------------------------*/
 #define DHCP_ARP_TASK_STACK_SIZE    (256)
 #define DHCP_ARP_TASK_PRIORITY      (2)  /* Lower priority service task */
-#define DHCP_ARP_TABLE_SIZE         (16) /* Max DHCP/ARP entries (reduced from 32) */
+#define DHCP_ARP_TABLE_SIZE         (32) /* Max DHCP/ARP entries (as in the original) */
 #define DHCP_ARP_TIMEOUT            (360) /* Timeout in seconds */
 
 /* Exported types ------------------------------------------------------------*/
@@ -87,6 +87,18 @@ void DHCP_ResetTable(void);
  * @retval 1 if found, 0 if not found
  */
 int DHCP_ARP_LookforMACFromIP(uint8_t *MAC_out, uint32_t IP_addr);
+
+/**
+ * @brief ARP module (single implementation: proxy + learning + client request).
+ *        All three run in the Ethernet task, which owns the MACRAW socket.
+ * @param frame Complete Ethernet frame (header included)
+ */
+void ARP_RxPacketTreatment(const uint8_t *frame, int size);
+void ARP_ClientRequest(uint32_t IP_requested);
+
+/* Provided by task_ethernet.c */
+int  Eth_SendRawFrame(const uint8_t *frame, uint16_t len);   /* 0 = sent */
+void Eth_FlushTempBuffer(uint32_t ip);
 
 /**
  * @brief Print DHCP/ARP table entries (for debugging)

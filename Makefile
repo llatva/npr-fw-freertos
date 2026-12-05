@@ -9,7 +9,7 @@ DEBUG = 1
 OPT = -Og
 BUILD_DIR = build
 APP_BASE_ADDR ?= 0x08002000
-APP_REGION_SIZE_BYTES := 251904
+APP_REGION_SIZE_BYTES := 249856
 BOOTLOADER_BIN ?= bootloader/bootloader.bin
 
 C_SOURCES = Core/Src/main.c

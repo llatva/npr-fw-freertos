@@ -112,7 +112,8 @@ uint16_t CONF_frequency_HD = 17000;         /* Default 437.000 MHz (17MHz offset
 int16_t CONF_freq_shift = 0;                /* Frequency shift in kHz (default 0) */
 uint8_t CONF_radio_PA_PWR = 0x7F;           /* RF power (default 127 = max) */
 uint32_t CONF_master_down_IP = 0;           /* Master FDD down IP address */
-uint8_t CONF_modem_MAC[6] = {0x4E, 0x46, 0x50, 0x52, 0x00, 0x01}; /* NFPR:00:01 */
+uint8_t CONF_modem_MAC[6] = {0x4E, 0x46, 0x50, 0x52, 0x00, 0x01}; /* NFPR:xx:xx, LS bytes set from config */
+uint8_t CONF_transmission_method = 0;
 
 /* Downlink signal quality */
 volatile uint8_t downlink_RSSI = 0;
