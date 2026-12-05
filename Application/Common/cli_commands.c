@@ -197,10 +197,11 @@ void CLI_Init(CLI_Context_t *ctx, CLI_OutputFunc_t output_func,
 void CLI_SendWelcome(CLI_Context_t *ctx) {
     const char *welcome = 
         "\r\n"
-        "=====================================================\r\n"
+        "===============================================================\r\n"
         "  NPR-70 / TACNPR modem, " FW_VERSION "\r\n"
+        "  Original fw by Guillaume F4HDK, FreeRTOS port by Lasse OH3HZB\r\n"
         "  Type 'help' for commands\r\n"
-        "=====================================================\r\n";
+        "===============================================================\r\n";
     
     if (ctx->output_func) {
         ctx->output_func((const uint8_t *)welcome, strlen(welcome), ctx->user_data);
@@ -255,8 +256,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                        "  reset_to_default  - Factory reset (restore defaults)\r\n"
                        "%s"
                        "  reboot            - Restart the modem\r\n"
-                       "  exit, logout      - Close connection\r\n"
-                       "  73                - Ham radio goodbye\r\n\r\n"
+                       "  exit, logout      - Close connection\r\n\r\n"
                        "Set parameters:\r\n"
                        "  callsign, is_master, network_id, frequency\r\n"
                        "  modulation, freq_shift, RF_power\r\n"
