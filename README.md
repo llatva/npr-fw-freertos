@@ -13,6 +13,24 @@ The NPR-70 is a high-speed amateur radio data modem operating in the 430-440 MHz
 
 This port migrates the original mbed OS-based firmware to FreeRTOS 11.1.0 LTS.
 
+## Firmware Versioning
+
+Firmware version is centralized in [Core/Inc/firmware_version.h](Core/Inc/firmware_version.h).
+
+- Semantic format: major.minor.subminor
+- Macros:
+  - FW_VERSION_MAJOR
+  - FW_VERSION_MINOR
+  - FW_VERSION_SUBMINOR
+  - FW_VERSION (composed product string)
+
+Update rules:
+- Increment subminor for bug fixes, small behavior changes, and doc/observability changes.
+- Increment minor for backward-compatible feature additions, then reset subminor to 0.
+- Increment major for breaking/protocol changes, then reset minor and subminor to 0.
+
+Do not hardcode version strings elsewhere; use FW_VERSION as the single source for operator-visible version output.
+
 ## Hardware Platform
 
 - **MCU**: STM32L432KC (Cortex-M4F)

@@ -28,6 +28,7 @@
 
 #define SYS_DFU_ROM_BASE_ADDR 0x1FFF0000U
 
+/* Bitmask describing runtime side effects required after a successful set command. */
 #define CLI_SET_APPLY_NONE                     0x0000U
 #define CLI_SET_APPLY_NETCFG                   0x0001U
 #define CLI_SET_APPLY_DHCP_RESET               0x0002U
@@ -104,6 +105,7 @@ static void CLI_AppendText(char *buffer, uint16_t buffer_size, int *len, const c
 }
 
 static void CLI_ApplySetSideEffects(uint32_t flags, char *buffer, uint16_t buffer_size, int *len) {
+    /* Apply network-layer changes immediately when safe to keep runtime state aligned with CLI config. */
     if ((flags & CLI_SET_APPLY_NETCFG) != 0U) {
         if (DHCPARPTask_ApplyNetworkConfig() == 0) {
             CLI_AppendText(buffer, buffer_size, len, "LAN parameters applied to W5500.\r\n");
@@ -118,6 +120,7 @@ static void CLI_ApplySetSideEffects(uint32_t flags, char *buffer, uint16_t buffe
 
     if ((flags & CLI_SET_APPLY_RADIO_QUEUE_RESET) != 0U) {
         if (xRadioTxQueue != NULL) {
+            /* Drop stale payloads that were built for old config to avoid mixed-parameter TX bursts. */
             xQueueReset(xRadioTxQueue);
             CLI_AppendText(buffer, buffer_size, len, "Radio TX queue flushed.\r\n");
         }
@@ -151,6 +154,7 @@ static int CLI_RunNullFrameTxTest(uint16_t frame_count, uint16_t *queued, uint16
         return -1;
     }
 
+    /* Use TDMA null-frame generation for a deterministic queue/air-path exercise without payload crafting. */
     for (uint16_t i = 0; i < frame_count; i++) {
         if (TDMA_QueueNullFrame(70) == pdPASS) {
             q++;
@@ -511,6 +515,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             len = strlen((char *)tx_data);
         }
         else if (strcmp(param1, "buffers") == 0 || strcmp(param1, "static") == 0) {
+            /* Keep legacy compatibility: display static maps to current buffer diagnostics. */
             size_t free_heap = xPortGetFreeHeapSize();
             len = snprintf((char *)tx_data, ctx->response_size, "Buffers (LID: ptr, last_used_ms):\r\n");
             for (int i = 0; i < RADIO_ADDR_TABLE_SIZE && len < (ctx->response_size - 80); i++) {

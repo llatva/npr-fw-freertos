@@ -173,7 +173,7 @@ static void TDMA_MasterAllocation(void)
         }
     }
     
-    /* 4) First allocation pass - round robin */
+    /* 4) First allocation pass - demand-weighted round robin */
     remaining_needs = 1;
     while ((allocated_slots < 15) && (remaining_needs > 0)) {
         /* Master */
@@ -203,7 +203,7 @@ static void TDMA_MasterAllocation(void)
         }
     }
     
-    /* 5) Second allocation pass - round robin of remaining, even without needs */
+    /* 5) Second pass fills remaining slots to keep frame timing deterministic at 15 slots. */
     while (allocated_slots < 15) {
         master_allocated_slots++;
         allocated_slots++;
@@ -291,7 +291,7 @@ static void TDMA_MasterAllocation(void)
         }
     }
     
-    /* Discovery slot */
+    /* Discovery slot stays present so unregistered clients can still request admission. */
     TDMA_alloc_frame_raw[size_wo_FEC++] = 0x7E;  /* Discovery client ID */
     TDMA_alloc_frame_raw[size_wo_FEC++] = TDMA_offset_multi_frame & 0xFF;  /* Offset LSB */
     TDMA_alloc_frame_raw[size_wo_FEC++] = (TDMA_offset_multi_frame >> 8) & 0xFF;  /* Offset MSB */
@@ -411,7 +411,7 @@ void vTDMATask(void *argument)
                     /* Increment frame counter */
                     tdma_frame_nb = (tdma_frame_nb + 1) & 0x1F;
                     
-                    /* Check if this is our allocated slot (multiframe) */
+                    /* Check if this frame index matches our current multiframe assignment. */
                     if ((tdma_frame_nb & my_multiframe_mask) == 
                         (my_multiframe_id & my_multiframe_mask)) {
                         /* Keep synchronization by emitting a NULL frame when no user payload is queued. */
@@ -426,7 +426,7 @@ void vTDMATask(void *argument)
                 }
             }
             
-            /* Age out allocation */
+            /* Age out allocation after several missed sync frames and fall back to reconnecting. */
             if (master_top_age > (conf_tdma_frame_duration * 3)) {
                 /* No sync for 3+ frames - lost connection */
                 if (my_client_radio_connexion_state == 2) {
@@ -510,7 +510,7 @@ void TDMA_ProcessAllocation(const uint8_t *alloc_data, uint16_t size)
                 time_max_TX_burst = (loc_TDMA_slot_length * CONF_TDMA_slot_duration) + 
                                     ((loc_TDMA_slot_length - 1) * CONF_TDMA_slot_margin);
                 
-                /* Extract multiframe info */
+                /* Extract multiframe info (period mask + frame index) used by slot check in client loop. */
                 my_multiframe_id = alloc_data[i + 4] & 0x0F;  /* Lower 4 bits = ID */
                 my_multiframe_mask = (alloc_data[i + 4] >> 4) & 0x0F;  /* Upper 4 bits = period */
                 my_multiframe_mask = LUT_multif_mask[my_multiframe_mask];
@@ -622,13 +622,14 @@ BaseType_t TDMA_QueueNullFrame(uint8_t size)
     size_w_FEC = FEC_SizeWithEncoding(size_wo_FEC);
     rframe_length = size_w_FEC + 1 - SI4463_OFFSET_SIZE;
 
-    /* Build frame in TX_TDMA_intern_data */
+    /* Build radio payload as [TDMA byte][FEC payload] in the shared TX scratch buffer. */
     TX_TDMA_intern_data[0] = 0;  /* Timer (filled later) */
     TX_TDMA_intern_data[1] = rframe_length;
     TX_TDMA_intern_data[2] = TDMA_GenerateByte(1);  /* TDMA byte with sync */
 
     size_w_FEC = FEC_Encode(null_frame, TX_TDMA_intern_data + 3, size_wo_FEC);
 
+    /* Queue through the same radio TX queue used by TDMA/signaling/Ethernet producers. */
     return EnqueueRadioTxPayload(TX_TDMA_intern_data + 2, (uint16_t)(size_w_FEC + 1));
 }
 

@@ -65,7 +65,7 @@ uint8_t *GetOrAllocBuffer(uint8_t LID)
     /* Get buffer size based on SRAM configuration */
     uint16_t buf_size = GetActiveEthernetPacketDataSize();
     
-    /* Check if enough heap (need buf_size + margin) */
+    /* Keep a safety margin so task stacks and transient frame buffers are not starved. */
     if (xPortGetFreeHeapSize() <= (buf_size + 200U)) return NULL;
     
     uint8_t *buf = pvPortMalloc(buf_size);
@@ -81,6 +81,7 @@ void FreeIdleBuffers(void)
     uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
     for (int i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
         if (ethernet_buffer[i] != NULL) {
+            /* Reclaim inactive per-client reassembly buffers to control long-run heap pressure. */
             if (now > buffer_last_used_ms[i] && (now - buffer_last_used_ms[i]) > 60000) {
                 vPortFree(ethernet_buffer[i]);
                 ethernet_buffer[i] = NULL;
@@ -194,8 +195,10 @@ static void ProcessRxInterrupt(uint32_t timestamp)
         return;
     }
 
+    /* Normalize RX time so TDMA TA estimation uses a consistent preamble reference point. */
     rx_timer = timestamp - CONF_radio.long_preamble_duration_for_TA;
     if (is_TDMA_master && (CONF_radio.master_FDD == 2) && (rx_timer > TDMA_slave_last_master_top)) {
+        /* In FDD-up mode, convert absolute timer to master-relative timeline. */
         rx_timer -= TDMA_slave_last_master_top;
     }
 
@@ -251,6 +254,7 @@ static void ProcessRadioTxQueue(void)
         return;
     }
 
+    /* We consume exactly one queued payload per pass to preserve producer fairness. */
     status = SI4463_PrepareTX(hsi4463, 0);
     if (status != HAL_OK) {
         return;
@@ -268,6 +272,7 @@ static void ProcessRadioTxQueue(void)
         }
     }
 
+    /* Hand off to radio HW; completion/interrupt handling continues in the ISR path. */
     (void)SI4463_StartTx(hsi4463, 0, tx_pkt.length);
 }
 
@@ -408,7 +413,7 @@ static void RadioProcessingLoop(void)
                             size_received[LID] = segment_size;
                             buffer_last_used_ms[LID] = xTaskGetTickCount() * portTICK_PERIOD_MS;
                         }
-                    } else if ((seg_counter == (prev_seg_counter[LID] + 1)) && 
+                          } else if ((seg_counter == (prev_seg_counter[LID] + 1)) && 
                                (pkt_counter == curr_pkt_counter[LID])) {
                         /* Continuation segment */
                         uint8_t *buf = ethernet_buffer[LID];
@@ -422,7 +427,7 @@ static void RadioProcessingLoop(void)
                             size_received[LID] = 0;
                         }
                     } else {
-                        /* Continuity error - reset */
+                        /* Segment continuity broke; drop partial packet and wait for next packet start. */
                         size_received[LID] = 0;
                     }
 
@@ -472,7 +477,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
         RadioISREvent_t event;
 
         event.timestamp = GetMicrosecondTimer();
-        event.event_type = 0; /* simplify to RX for now; real code may inspect state */
+        event.event_type = 0; /* Current merged path treats SI4463 IRQ as RX-triggered work item. */
 
         xQueueSendFromISR(xRadioISRQueue, &event, &xHigherPriorityTaskWoken);
         portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
@@ -496,7 +501,7 @@ static void ProcessIPv4Packet(uint8_t client_ID, uint8_t *data, uint16_t size)
         eth_packet.length = size;
         memcpy(eth_packet.data, data, size);
         
-        /* Send to Ethernet TX queue */
+        /* Forward decoded L2/L3 payload to Ethernet task; queue backpressure drops are intentional. */
         if (xQueueSend(xEthernetTxQueue, &eth_packet, pdMS_TO_TICKS(10)) != pdTRUE) {
             /* Queue full - packet dropped */
         }

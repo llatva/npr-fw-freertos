@@ -83,6 +83,7 @@ static void Telnet_OutputFunc(const uint8_t *data, uint16_t len, void *user_data
 }
 
 static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line) {
+    /* Match only explicit watch commands to keep telnet behavior deterministic. */
     if (strcmp(cmd_line, "status watch") == 0) {
         return CLI_WATCH_STATUS;
     }
@@ -237,6 +238,7 @@ static void ProcessTelnetConnection(void) {
                         W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)msg, strlen(msg));
                         xSemaphoreGive(xSPI3Mutex);
                     }
+                    /* While watch is active, consume input bytes until Ctrl+C to avoid command interleaving. */
                     continue;
                 }
                 

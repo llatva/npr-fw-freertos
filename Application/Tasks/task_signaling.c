@@ -357,7 +357,7 @@ static uint32_t Signaling_LookforIPRange(uint32_t req_size) {
         answer = current_tested_pos;
     }
     
-    // Search through allocated ranges
+    /* First-fit search through occupied ranges; keeps assignment deterministic across reconnects. */
     for (i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
         if (CONF_radio_addr_table_status[i]) {
             current_tested_pos = CONF_radio_addr_table_IP_begin[i] +
@@ -435,7 +435,7 @@ static void Signaling_ConnectReqProcess(uint8_t *client_callsign, uint32_t req_I
         }
     }
     
-    // Initialize TA if newly connected
+    /* Only reinitialize TA when entry transitions from free->active to avoid jitter on normal refreshes. */
     if ((existing_entry != -1) && (previous_status == 0) && (loc_ack == 1)) {
         TDMA_init_TA(client_ID, TA_input);
     }
@@ -833,6 +833,7 @@ static void Signaling_PeriodicCall(void) {
     
     // CLIENT STATE MACHINE
     if (!is_TDMA_master) {
+        /* State 1: periodic connect request with sparse retries to limit control-channel load. */
         if ((my_client_radio_connexion_state == 1) &&
             (connect_state_machine_counter > 2)) {
             // Waiting for connection
@@ -850,6 +851,7 @@ static void Signaling_PeriodicCall(void) {
             }
         }
         
+        /* State 2: keepalive/refresh while connected (ACK RX path resets timeout counters). */
         if ((my_client_radio_connexion_state == 2) &&
             (connect_state_machine_counter > 5)) {
             // Already connected, periodic update
@@ -857,6 +859,7 @@ static void Signaling_PeriodicCall(void) {
             // No counter reset, the ACK reception does it
         }
         
+        /* State 3: rejected; retry more slowly to avoid repeated contention. */
         if ((my_client_radio_connexion_state == 3) &&
             (connect_state_machine_counter > 15)) {
             // Rejected, new attempt every 15 periods
@@ -869,6 +872,7 @@ static void Signaling_PeriodicCall(void) {
             // Timeout, no ACK received for long time
             my_client_radio_connexion_state = 1;
             if (xRadioTxQueue != NULL) {
+                /* Flush stale data-plane packets before re-entering connect state. */
                 xQueueReset(xRadioTxQueue);
             }
             my_radio_client_ID = 0x7E;

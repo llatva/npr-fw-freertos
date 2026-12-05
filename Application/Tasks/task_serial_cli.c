@@ -36,6 +36,7 @@ static CLI_Context_t cli_ctx;
 static uint8_t response_buffer[CLI_MAX_RESPONSE_LEN];
 
 static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line) {
+    /* Exact-match parser keeps watch mode explicit and avoids surprising aliases. */
     if (strcmp(cmd_line, "status watch") == 0) {
         return CLI_WATCH_STATUS;
     }
@@ -95,6 +96,7 @@ void vSerialCLITask(void *argument) {
     
     /* Task main loop */
     for (;;) {
+        /* Periodic watch output runs in the task context so it uses the same output path as normal commands. */
         if (watch_mode != CLI_WATCH_NONE && (int32_t)(xTaskGetTickCount() - next_watch_tick) >= 0) {
             const char *watch_cmd = (watch_mode == CLI_WATCH_STATUS) ? "status" : "who";
             (void)CLI_ProcessCommand(&cli_ctx, watch_cmd);
@@ -115,6 +117,7 @@ void vSerialCLITask(void *argument) {
                     stats.chars_sent += strlen(msg);
                     CLI_SendPrompt(&cli_ctx);
                 }
+                /* Ignore normal input while watching; only Ctrl+C is used to stop streaming output. */
                 continue;
             }
             

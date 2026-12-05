@@ -158,8 +158,8 @@ int main(void)
   MX_TIM2_Init();
   MX_USART2_UART_Init();
 
-  /* Print boot banner - matching original NPR-70 style */
-  printf("\r\n\r\nNPR-70, FreeRTOS FW v1.0\r\n");
+  /* Print boot banner using centralized firmware version string. */
+  printf("\r\n\r\nNPR-70, %s\r\n", FW_VERSION);
   printf("Build: %s %s\r\n", __DATE__, __TIME__);
   printf("Serial: 921600 baud, 8N1\r\n");
   printf("=================================\r\n");

@@ -35,6 +35,7 @@ extern "C" {
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
+#include "firmware_version.h"
 
 /* Memory Section Attributes -------------------------------------------------*/
 /**
@@ -55,9 +56,6 @@ extern "C" {
 #define EVENT_ETHERNET_LINK_UP      (1 << 4)
 #define EVENT_TDMA_MASTER           (1 << 5)
 #define EVENT_TDMA_CONNECTED        (1 << 6)
-
-/* Firmware version */
-#define FW_VERSION "NPR-FreeRTOS-fw-1.8.0"
 
 /* Hardware Pin Definitions for STM32L432KC */
 /* SPI1 - SI4463 Radio */
