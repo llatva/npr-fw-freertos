@@ -9,9 +9,9 @@
 
 ## 1. Executive summary
 
-**Status update (v1.8.2): work-order item 1 (bring-up blockers) is done; the radio core is still open.**
+**Status update (v1.9.0): work-order items 1 (bring-up blockers) and 2 (radio core) are done in code; the RF link has NOT yet been validated on hardware. Ethernet bridging (item 3), config/identity (item 4) and robustness (item 5) are still open.**
 
-**Verdict (at review time, `e94cfde`): the port can't currently put a frame on the air or receive one, and it can't interoperate with mbed NPR-70 nodes.**
+**Verdict (at review time, `e94cfde`; items 1 and 2 since fixed, see the DONE notes below): the port can't currently put a frame on the air or receive one, and it can't interoperate with mbed NPR-70 nodes.**
 `make build` passes (88 KB flash, 5 minor warnings), but a clean build says little about runtime here.
 
 The port reproduces the original's **data formats** faithfully: FEC (4,3) interleave, segmenter byte, signaling TLVs, the WHOIS/CONNECT/ACK/NACK layouts and the TDMA allocation-frame layout all match byte for byte. What's missing or broken is the **machinery** that uses those formats. The mbed firmware is an interrupt-driven, time-scheduled TDMA radio. The port replaced it with a polled queue ("dequeue one frame every 5 ms, send it now"). As a result:
@@ -54,24 +54,24 @@ Most of these are mechanical to fix. The recommended route for the radio core (�
 
 | Element | Original | Port | Status |
 |---|---|---|---|
-| Air frame | `[len=size_w_FEC+1-90][TDMA byte][FEC payload]`, START_TX size = len+1+90 | Data: `[FEC]` only. Signaling: `[0x00][FEC]`. TDMA alloc: `[TDMA][FEC]`. No length byte, START_TX size excludes it | ❌ P0 |
+| Air frame | `[len=size_w_FEC+1-90][TDMA byte][FEC payload]`, START_TX size = len+1+90 | Same layout for all producers (v1.9.0) | ✅ (v1.9.0, untested on air) |
 | FEC (4,3) + XOR "CRC" | `FEC_encode2`/`FEC_decode` | `FEC_Encode`/`FEC_Decode`, identical math | ✅ |
 | `size_w_FEC_compute` | `4*ceil(n/3)+4` | identical | ✅ |
 | Parity tables | `parity_bit_elab/check` | identical | ✅ |
-| RX length decode | `len + SI4463_offset_size(90)`, clamp 345 | raw `len`, no +90, no clamp | ❌ P0 |
-| Segmentation (252 B, min 63, segmenter byte) | `segment_and_push` | `SegmentAndPush` same layout | ✅ format / ❌ flow (P1) |
+| RX length decode | `len + SI4463_offset_size(90)`, clamp 345 | `len + 90`, clamp 345 (ISR and reader) | ✅ (v1.9.0) |
+| Segmentation (252 B, min 63, segmenter byte) | `segment_and_push` | `Radio_SegmentAndPush` (same layout, all-or-nothing admission) | ✅ (v1.9.0) |
 | Reassembly (per-LID, 14 B header room) | yes | yes (heap buffers) | ✅ / bounds ❌ (P2) |
-| TDMA byte | built at TX time by `TDMA_byte_elaboration(sync)`; master `0x40\|frame_nb`, client = uplink queue depth | never built for data/signaling; master signaling goes out as `0x00` (looks like uplink) | ❌ P0 |
+| TDMA byte | built at TX time by `TDMA_byte_elaboration(sync)`; master `0x40\|frame_nb`, client = uplink queue depth | built in `tx_new_frame()` | ✅ (v1.9.0) |
 | TDMA allocation frame layout | ID, offset LSB/MSB (×10 µs), slots, multiframe | identical layout | ✅ |
-| TDMA allocation *timing* | first frame of every master burst, `TDMA_top_measure()` at TX | queued to generic queue on a 1 ms poll; no top measure | ❌ P0 |
-| Frame counter | +1 per sync frame | +2 per frame (double increment) | ❌ P1 |
-| `TDMA_byte_RX_interp` (master learns needs; client learns top and schedules TX) | yes | **not ported** | ❌ P0 |
-| Client TX scheduling at `RX_time + offset` | `SI4463_prepa_TX_1_call.attach_us` | **none**; client TXs whenever its queue is non-empty | ❌ P0 |
-| TA measurement | parity/sync checks, `measured_offset - 10*offset`, IIR filter, `0x7E` discovery | stub: writes raw RX timer into `TDMA_table_TA` | ❌ P1 |
-| Timing constants per modulation | set in `SI4463_configure_from_XX` | hardcoded (100000/6840…), match no modulation | ❌ P1 |
+| TDMA allocation *timing* | first frame of every master burst, `TDMA_top_measure()` at TX | same (`decide_new_TX_or_not`) | ✅ (v1.9.0) |
+| Frame counter | +1 per sync frame | +1 per sync frame | ✅ (v1.9.0) |
+| `TDMA_byte_RX_interp` (master learns needs; client learns top and schedules TX) | yes | `TDMA_ByteRxInterp` | ✅ (v1.9.0) |
+| Client TX scheduling at `RX_time + offset` | `SI4463_prepa_TX_1_call.attach_us` | TIM2 CC1 (`Radio_SchedulePrepaTx1`) | ✅ (v1.9.0) |
+| TA measurement | parity/sync checks, `measured_offset - 10*offset`, IIR filter, `0x7E` discovery | `TDMA_TA_MeasureSingleFrame` | ✅ (v1.9.0) |
+| Timing constants per modulation | set in `SI4463_configure_from_XX` | `mod_table[]` in `radio_core.c` | ✅ (v1.9.0) |
 | Signaling TLVs (0x01/05/06/07/0B/0C) | — | byte-exact | ✅ |
 | Client connect state machine | — | ported, but boot state/ID wrong | ⚠️ P1 |
-| Sync word per network ID | `hash_netID[ID]` → prop 0x11/0x03 | not set | ❌ P1 |
+| Sync word per network ID | `hash_netID[ID]` → prop 0x11/0x03 | set in `configure_from_h()` | ✅ (v1.9.0) |
 | Ethernet MACRAW RX | parse from `RX_data+2`, one frame per read | parse from `+0`; reads all of RSR at once | ❌ P0 |
 | IPv4 radio→LAN | rewrite src MAC/ethertype, ARP lookup, hold-buffer, routing rules | none: zero header, no routing | ❌ P0 |
 | ARP proxy / ARP client | proxy, reply learning, `ARP_client_request` | broken proxy (offsets), learning is dead code, no client request | ❌ P1 |
@@ -85,7 +85,9 @@ Format: **ID — title.** Location, then evidence, impact and fix.
 
 ### P0 — Blockers
 
-#### P0-1 — Si4463 never configured, tuned, or started
+#### ✅ P0-1 — Si4463 never configured, tuned, or started
+> **DONE v1.9.0:** Boot bring-up: `Radio_ConfigureAll()` (SDN 10/500/200 ms, per-modulation register table + TDMA constants, field-2 max, FIFO thresholds, sync word from network ID, PA power, TX/RX hop commands, `Radio_ComputeFreqParams()`, `set_frequency()`) runs from the TDMA housekeeping task, followed by `Radio_On(1,0,1)` when `radio_on_at_start`. `radio on` = `Radio_On(1,1,0)`, `radio off` = `Radio_Off(1)`; PHY `set` commands apply through `Radio_OffIfNecessary/RestartIfNecessary`. Register tables copied to `Application/Radio/SI4463_config/` (70 cm only; the 2 m tables are present but not built). *Not yet validated on hardware.*
+
 - `Core/Src/main.c:351` calls only `SI4463_Init()`, which toggles CS/SDN. `SI4463_ConfigureFromArray`, `SI4463_SetPower`, frequency programming, `StartRx` and any `RADIO_on` equivalent have **no callers**. No `SI4463_config_*.h` exists outside `ORIG-sources`.
 - `cli radio on` (`cli_commands.c:565`) only sets `CONF_radio.state_ON_OFF = 1`.
 - **Impact:** the chip stays at power-on defaults. No modem config, no channel, no RX.
@@ -108,12 +110,16 @@ Format: **ID — title.** Location, then evidence, impact and fix.
 - `PTT_PA` (PA9) and `FDD_TRIG` (PA10) are **never configured or driven anywhere**. On the NPR-70 board PA9 keys the external PA, so the PA is never keyed.
 - **Fix:** configure PA11/PA12/PA9 as PP outputs, set the initial levels the way `main.cpp:110-121` does (CS high, PTT low), and set PA10 as input for FDD. Drive PTT in `prepa_TX_1` (high) and `TX_to_RX_transition` (low), as in `SI4463.cpp:820,886`.
 
-#### P0-4 — `GET_INT_STATUS` called with "clear nothing"
+#### ✅ P0-4 — `GET_INT_STATUS` called with "clear nothing"
+> **DONE v1.9.0:** All acknowledgements use the original's `~treated` masks via `si_clear_it()`; `si4463_driver.c` (with the `0xFF,0xFF` calls) was retired to `Application/archive/`. *Not yet validated on hardware.*
+
 - `si4463_driver.c:584,612`, `task_radio_combined.c:169,185,194,229,236` call `SI4463_ClearInterrupts(ctx, 0xFF, 0xFF)`. In the Si446x API a **0** bit clears the pending flag and a 1 bit leaves it. The original uses `clear_IT(0,0)` or `~treated` (`SI4463.cpp:793-795,860,883`).
 - **Impact:** nIRQ never de-asserts. With the falling-edge EXTI, **no second interrupt ever arrives**.
 - **Fix:** `SI4463_ClearInterrupts(ctx, 0x00, 0x00)` for "clear all". Use `~mask` when acknowledging selectively (§5).
 
-#### P0-5 — On-air frame format wrong (no length byte, wrong or missing TDMA byte)
+#### ✅ P0-5 — On-air frame format wrong (no length byte, wrong or missing TDMA byte)
+> **DONE v1.9.0:** TX frames are stored and sent as `[timer][len][TDMA][FEC]`; `tx_new_frame()` fills the TDMA byte with `TDMA_ByteElaboration(sync)` and START_TX uses `len+1+90`. All producers (`Radio_SegmentAndPush`, `Signaling_FramePush`, `TDMA_MasterAllocation`, `TDMA_NULL_frame_init`) emit that layout. *Not yet validated on hardware.*
+
 - TX writes `tx_pkt.data` straight to the FIFO and calls `StartTx(len)` (`task_radio_combined.c:263-276`). Producers:
   - `SegmentAndPush` → `[FEC]` only (`task_ethernet.c:586-591`)
   - `Signaling_FramePush` → `[0x00][FEC]` (`task_signaling.c:790-792`)
@@ -122,7 +128,9 @@ Format: **ID — title.** Location, then evidence, impact and fix.
 - **Impact:** every receiver, port or mbed, misreads the first FEC byte as the length. Even with the length byte added, master signaling would carry TDMA byte `0x00` (uplink), and clients drop it (`L1L2_radio.cpp:162`).
 - **Fix:** keep the original `rframe_TX` layout in the TX FIFO: `[timer_coarse][len][TDMA placeholder][FEC…]`. Fill the TDMA byte in `TX_new_frame()` using `TDMA_byte_elaboration(sync)`.
 
-#### P0-6 — TX: no burst, no FIFO streaming, no preamble, no return to RX
+#### ✅ P0-6 — TX: no burst, no FIFO streaming, no preamble, no return to RX
+> **DONE v1.9.0:** `prepa_TX_1` → `prepa_TX_2` (+350 µs) → `decide_new_TX_or_not` (+530 µs) on TIM2 CC1/CC2/CC3; 30+95 byte pre-fill, refill on almost-empty (`hw_tx_it`), long/short preamble, PTT (PA9) driven, `tx_to_rx_transition()` after the burst. *Not yet validated on hardware.*
+
 - `ProcessRadioTxQueue` (`task_radio_combined.c:240-277`):
   - `PrepareTX(…, 0)` sets **preamble length 0** (original: `CONF_preamble_TX_long`, then `_short`).
   - Writes the **whole frame (up to ~350 B) into the 129-byte TX FIFO before START_TX**, which overflows. The original pre-fills 30 + 95 bytes and refills on FIFO-almost-empty (`SI4463.cpp:1059-1071,1110-1121`).
@@ -131,12 +139,16 @@ Format: **ID — title.** Location, then evidence, impact and fix.
   - TX channel is hard 0. Original: `CONF_channel_TX` plus `TX_HOP`.
 - **Fix:** port `prepa_TX_1/2`, `decide_new_TX_or_not`, `TX_new_frame`, `HW_TX_IT` and `TX_to_RX_transition` as-is (§5).
 
-#### P0-7 — RX: reads the FIFO on any IRQ, after a 1 ms sleep, all at once
+#### ✅ P0-7 — RX: reads the FIFO on any IRQ, after a 1 ms sleep, all at once
+> **DONE v1.9.0:** `rx_it()` is a line-by-line port of `SI4463_RX_IT` (FRR, treated/synth XOR logic, RSSI latched at sync, threshold reads, nIRQ re-check loop) in the EXTI3 ISR. Bounded to 64 iterations, then re-pends the IRQ instead of trapping the CPU. *Not yet validated on hardware.*
+
 - `ProcessRxInterrupt` (`task_radio_combined.c:142-230`): every IRQ is treated as "packet ready" (`event_type = 0` always, `:480`), including SYNC_DETECT and TX-side IRQs. It sleeps `vTaskDelay(1)` and reads the length byte plus up to 345 bytes from a **129-byte FIFO**. Packets longer than ~129 B overflow during reception. The original drains on RX_FIFO_ALMOST_FULL (threshold 90) and completes on PACKET_RX, inside `SI4463_RX_IT` (`SI4463.cpp:675-810`).
 - RSSI is read 1 ms late instead of at sync detect. The timestamp belongs to whichever IRQ happened.
 - **Fix:** port `SI4463_RX_IT` with its "treated/synth" XOR logic, FIFO-threshold reads and nIRQ-reassert loop.
 
-#### P0-8 — RX FIFO parser drops the +90 length offset
+#### ✅ P0-8 — RX FIFO parser drops the +90 length offset
+> **DONE v1.9.0:** RX header is `[timer24][RSSI][len]`; the reader applies `+90` and the 345 clamp (`radio_RX_FIFO_dequeue`). RX frames that do not fit the FIFO are dropped, not interleaved. *Not yet validated on hardware.*
+
 - `task_radio_combined.c:327-343`: `rframe_length = RX_FIFO_ReadByte(...)` and `size_w_FEC = rframe_length - 1`. The original uses `+ SI4463_offset_size` and clamps to `SI4463_CONF_max_field2_size` (`L1L2_radio.cpp:113-117`).
 - **Impact:** FEC decodes the wrong span (always fails). `RX_FIFO_RD_point` advances 90 bytes short, so **every following header is garbage**. Also `if (rframe_length == 0) return;` returns after consuming 5 header bytes, a second desync path.
 - **Fix:**
@@ -145,7 +157,9 @@ Format: **ID — title.** Location, then evidence, impact and fix.
   if (rframe_length > SI4463_CONF_MAX_FIELD2_SIZE) rframe_length = SI4463_CONF_MAX_FIELD2_SIZE;
   ```
 
-#### P0-9 — RX FIFO in external SPI SRAM, byte by byte, inside critical sections that take a mutex
+#### ✅ P0-9 — RX FIFO in external SPI SRAM, byte by byte, inside critical sections that take a mutex
+> **DONE v1.9.0:** RX FIFO is a plain 2 KB SRAM2 ring with 32-bit free-running indices (SPSC: ISR writes, radio task reads); `FEC_Decode` indexes it directly. No mutex, no critical section, no external SRAM for the RX path (`RX_FIFO_*` accessors removed). *Not yet validated on hardware.*
+
 - `RX_FIFO_WriteByte/ReadByte` → `ExtSRAM_Write/Read` (`app_common.c:240-253`), each of which does `xSemaphoreTake(xSPI3Mutex, 100ms)` (`ext_sram_driver.c:450-455`). They're called **inside `taskENTER_CRITICAL()`** (`task_radio_combined.c:205-227, 315-345`). Blocking in a critical section is undefined in FreeRTOS. With the tick masked, the 100 ms timeout never elapses, so if Ethernet/Telnet holds SPI3, this is a **livelock**.
 - Performance: FEC decode costs ~2 SPI transactions per byte, about 700 SPI CS cycles per frame, all contending with W5500 traffic.
 - Each `ExtSRAM_Read/Write` frame is **560 B of stack** (512 B dummy buffer) (P0-12).
@@ -207,7 +221,9 @@ Task stacks (`main.c:398-438`, in words) vs. measured worst-case frames (`-fstac
 - `ProcessIPv4Packet` (`task_radio_combined.c:493-512`) queues `ethernet_buffer[LID]` as-is to socket 0. The 14 header bytes are **zeros** (`memset` at alloc). There's no src-MAC/ethertype rewrite, no `lookfor_MAC_from_IP`, no hold-buffer and flush-on-ARP-reply, and none of the master/client routing rules (LAN vs. gateway vs. forwarding to another radio client) from `IPv4_from_radio` (`Eth_IPv4.cpp:181-256`). Counters `RX_radio_IPv4_counter`/`G_downlink_bandwidth_temp` aren't updated.
 - **Fix:** port `IPv4_from_radio`, `flush_temp_Eth_buffer` and `lookfor_client_ID_from_IP` verbatim. Use the DHCP/ARP table (`DHCP_ARP_LookforMACFromIP`) and an ARP request on a miss (P1-12). Execute it in the Ethernet task context (post the reassembled frame), not in the radio task.
 
-#### P0-16 — No TDMA on either side
+#### ✅ P0-16 — No TDMA on either side
+> **DONE v1.9.0:** `task_tdma.c` is now a port of `TDMA.cpp`: master allocation at `prepa_TX_1` with `TDMA_TopMeasure()` at TX, `TDMA_ByteRxInterp` for both roles (client schedules `prepa_TX_1` through TIM2 CC1 at `RX_time + offset - delay`), slave timeout, `TDMA_SlaveAllocExploitation`. *Not yet validated on hardware.*
+
 - **Master:** the allocation frame must be the first frame of each burst, sent at `prepa_TX_1` time, with `TDMA_top_measure()` at that instant (`SI4463.cpp:991-1000`). The port enqueues it from a 1 ms-tick poll loop (`task_tdma.c:375-385`) behind whatever data is already queued. There's no burst window (`time_STOP_TX_burst`), no `CONF_radio_timeout` "master goes quiet when nobody's heard" logic, and no `RX_timeout` (mod 24).
 - **Client:** `TDMA_byte_RX_interp` isn't ported, so a client never learns `TDMA_slave_last_master_top`/`frame_nb` from received frames, and never schedules TX at `RX_time + offset_time_TX_slave − CONF_delay_prepTX1_2_TX`. `TDMA_slave_timeout` is replaced by a variant that only enqueues NULL frames. Data is transmitted **whenever the queue is non-empty**, colliding with the master's downlink and other clients.
 - **Master side of `TDMA_byte_RX_interp`** (uplink needs, `up2date`, force-fast) is missing too, so allocation always sees zero client demand.
@@ -223,28 +239,28 @@ Task stacks (`main.c:398-438`, in words) vs. measured worst-case frames (`-fstac
 
 | ID | Finding | Location | Fix |
 |---|---|---|---|
-| **P1-1** | **Frame counter advances by 2 per master frame**: `TDMA_GenerateByte(1)` increments, then the loop increments again. Slow-slot multiframe IDs (`0x20+(i&3)`, mask 3) for odd clients and discovery ID 3 (`0x23`) **never match**, and slow allocation runs every 2 frames instead of 4. | `task_tdma.c:316,552,388` | Increment only in byte elaboration on sync, as the original does. |
-| **P1-2** | Per-1 ms "up2date" decay loop (`current_time - last_check_time > 1000`) **decrements `uplink_st` ~170× per frame** and clears `up2date` before the allocation reads it. Not in the original. | `task_tdma.c:438-449` | Delete; step 2 inside `MasterAllocation` already does this once per frame. |
-| **P1-3** | TA measurement stubbed: no sync/parity/uplink checks, no `0x7E` branch (returns 0), no `−10·offset`, no IIR, and it **overwrites** `TDMA_table_TA` with the raw 24-bit timer. Offsets then fall back to "no TA", and `TDMA_init_TA` gets 0 on connect. | `task_radio_combined.c:522-543` | Port `TDMA_TA_measure_single_frame` verbatim. Default `TA_local = 100000` as the original does. |
-| **P1-4** | RX timer must be **24-bit**. The original masks `TDMA_slave_last_master_top & 0xFFFFFF` when computing offsets. The port compares 24-bit `rx_timer` with a 32-bit `TDMA_slave_last_master_top` (FDD-up branch, `:200`). | `task_radio_combined.c:199-203` | Keep the original masking everywhere. |
-| **P1-5** | `TDMA_ProcessAllocation` sets `my_client_radio_connexion_state = 2` on seeing its ID. The TDMA task sets state 1 after 3 missed tops. Neither is original behavior: state belongs to signaling (ACK/timeout). With the default `my_radio_client_ID = 0`, an unconnected client hears entry 0 and declares itself connected. | `task_tdma.c:520,430-435` | Remove; only signaling owns connection state. |
-| **P1-6** | Boot state wrong: original sets client `state=1, ID=0x7E` (master `state=2`) in config load and `RADIO_on(need_disconnect)`. The port leaves `state=0, ID=0`, so a client **never sends CONNECT** until the operator changes `is_master`, and it uses ID 0 (a valid master-allocated ID). | `app_common.c:61-62`, `task_signaling.c:128`, `config_flash.c` | Port the `config_flash.cpp` post-load logic and `RADIO_on/off` semantics. |
+| ✅ **P1-1** | **DONE v1.9.0:** Frame number increments only in `TDMA_ByteElaboration()` on sync frames. — *Was:* **Frame counter advances by 2 per master frame**: `TDMA_GenerateByte(1)` increments, then the loop increments again. Slow-slot multiframe IDs (`0x20+(i&3)`, mask 3) for odd clients and discovery ID 3 (`0x23`) **never match**, and slow allocation runs every 2 frames instead of 4. | `task_tdma.c:316,552,388` | Increment only in byte elaboration on sync, as the original does. |
+| ✅ **P1-2** | **DONE v1.9.0:** Decay loop removed; allocation step 2 handles it once per frame. — *Was:* Per-1 ms "up2date" decay loop (`current_time - last_check_time > 1000`) **decrements `uplink_st` ~170× per frame** and clears `up2date` before the allocation reads it. Not in the original. | `task_tdma.c:438-449` | Delete; step 2 inside `MasterAllocation` already does this once per frame. |
+| ✅ **P1-3** | **DONE v1.9.0:** `TDMA_TA_MeasureSingleFrame()` ported (sync/parity/uplink checks, `0x7E` branch, IIR 0.9, default `TA_local = 100000`). — *Was:* TA measurement stubbed: no sync/parity/uplink checks, no `0x7E` branch (returns 0), no `−10·offset`, no IIR, and it **overwrites** `TDMA_table_TA` with the raw 24-bit timer. Offsets then fall back to "no TA", and `TDMA_init_TA` gets 0 on connect. | `task_radio_combined.c:522-543` | Port `TDMA_TA_measure_single_frame` verbatim. Default `TA_local = 100000` as the original does. |
+| ✅ **P1-4** | **DONE v1.9.0:** 24-bit RX timestamps masked as in the original; `TDMA_SlaveTimeout` uses modular 24-bit age (the original compared a 24-bit top with the 32-bit timer, which silently disabled the feature after 16.7 s). — *Was:* RX timer must be **24-bit**. The original masks `TDMA_slave_last_master_top & 0xFFFFFF` when computing offsets. The port compares 24-bit `rx_timer` with a 32-bit `TDMA_slave_last_master_top` (FDD-up branch, `:200`). | `task_radio_combined.c:199-203` | Keep the original masking everywhere. |
+| ✅ **P1-5** | **DONE v1.9.0:** Allocation parsing no longer touches connection state; signaling owns it. — *Was:* `TDMA_ProcessAllocation` sets `my_client_radio_connexion_state = 2` on seeing its ID. The TDMA task sets state 1 after 3 missed tops. Neither is original behavior: state belongs to signaling (ACK/timeout). With the default `my_radio_client_ID = 0`, an unconnected client hears entry 0 and declares itself connected. | `task_tdma.c:520,430-435` | Remove; only signaling owns connection state. |
+| ⚠️ **P1-6** | **PARTIAL v1.9.0:** Radio_On/Off semantics ported (client: state 1, ID `0x7E`; master: state 2); the config-load defaults for a radio that is OFF at boot are still item 4. — *Was:* Boot state wrong: original sets client `state=1, ID=0x7E` (master `state=2`) in config load and `RADIO_on(need_disconnect)`. The port leaves `state=0, ID=0`, so a client **never sends CONNECT** until the operator changes `is_master`, and it uses ID 0 (a valid master-allocated ID). | `app_common.c:61-62`, `task_signaling.c:128`, `config_flash.c` | Port the `config_flash.cpp` post-load logic and `RADIO_on/off` semantics. |
 | **P1-7** | `is_master` **not persisted** (not in `FlashConfig_t`). Every reboot comes up as a client. | `config_flash.h:60-108` | Add `is_master` (and the other missing fields, P2-9); bump `CONFIG_VERSION`. |
 | **P1-8** | MAC fixed `4E:46:50:52:00:01` for every unit; the original randomizes the LS 16 bits once (ADC noise) and persists them. Duplicate MACs break ARP and bridging when units share a segment (FDD up/down pairs do). | `app_common.c:113` | Generate on first boot (ADC/RNG on PA0 or the L4 `RNG` peripheral) and persist. |
-| **P1-9** | Per-modulation timing (`CONF_TDMA_frame_duration`, slot/reduced slot, byte duration, preamble durations, `preamble_TX_long/short`, `Tx_rframe_timeout`, `radio_timeout(_small)`, `signaling_period`) is set by `configure_from_XX` in the original. The port uses fixed `100000/6840/3130…` that match none (e.g. mod 22 = `176000/9480/4330`, preamble 32/16). | `app_common.c:82-88` | Port the `configure_from_XX` constant blocks together with P0-1. |
-| **P1-10** | Network-ID sync word not programmed, so nets on the same frequency aren't isolated (and no interop with mbed nodes using ID ≠ default). `CONF_radio_network_ID` is documented as 0-255; the original hash table has 16 entries. | `si4463_driver.c:206-282`, `app_common.h:210` | Add the `hash_netID` property write; clamp the ID to 0-15 in the CLI. |
+| ✅ **P1-9** | **DONE v1.9.0:** Per-modulation constants live in `mod_table[]` in `radio_core.c` (values copied from `configure_from_XX`) and are applied by `Radio_ConfigureAll()`. — *Was:* Per-modulation timing (`CONF_TDMA_frame_duration`, slot/reduced slot, byte duration, preamble durations, `preamble_TX_long/short`, `Tx_rframe_timeout`, `radio_timeout(_small)`, `signaling_period`) is set by `configure_from_XX` in the original. The port uses fixed `100000/6840/3130…` that match none (e.g. mod 22 = `176000/9480/4330`, preamble 32/16). | `app_common.c:82-88` | Port the `configure_from_XX` constant blocks together with P0-1. |
+| ✅ **P1-10** | **DONE v1.9.0:** Sync word written from `hash_netID[ID & 0x0F]`; CLI already limits the ID to 0-15. — *Was:* Network-ID sync word not programmed, so nets on the same frequency aren't isolated (and no interop with mbed nodes using ID ≠ default). `CONF_radio_network_ID` is documented as 0-255; the original hash table has 16 entries. | `si4463_driver.c:206-282`, `app_common.h:210` | Add the `hash_netID` property write; clamp the ID to 0-15 in the CLI. |
 | **P1-11** | `RADIO_ADDR_TABLE_SIZE = 4` (original 7). A port master accepts only 4 clients; NACK reason 3 sooner; slow-slot group 2 (IDs 4-6) never exists. Interop is fine as long as a port **client** never gets ID ≥ 4 written into a 4-entry table: `Signaling_WhoisInterpret` guards it, OK. | `app_common.h:34`, `main.h:144` | Restore 7 once the per-client 1600 B heap buffers are gone (reassembly can share a pool). |
 | **P1-12** | ARP: the port's proxy is a re-implementation (and broken, P0-14). `ARPProxy`/`ARPRXPacketTreatment` in the DHCP task are **dead code** (compiler warns). `ARP_client_request`/`ARP_client_answer_treatment` (learning LAN MACs, e.g. the default gateway, needed by P0-15) are **not ported**. The ARP reply is sent with `W5500_SendData` (which issues SEND) **and** an extra `ExecCommand(SEND)`. | `task_ethernet.c:228-325`, `task_dhcp_arp.c:648,741` | One ARP module: proxy + learning + client request; delete the duplicate. Drop the second SEND. |
-| **P1-13** | **Shared TX scratch buffers across tasks**: `TX_signal_frame_raw/TX_signal_frame_point/loc_data` are used by the Signaling task (periodic) **and** the Radio task (`Signaling_ProcessRxFrame` → connect ACK/NACK → `TXAddEntry/FramePush`). `TX_TDMA_intern_data` is written by TDMA (master alloc) and by any caller of `TDMA_QueueNullFrame` (signaling, radio, CLI). In the original all of this ran in one context (main loop + ISRs with a defined order). | `task_signaling.c:51-62`, `task_tdma.c:314-319,626-630` | Signaling RX should *post* events to the signaling task (queue), not build frames in the radio task. Guard `TX_TDMA_intern_data` or keep it radio-owned. |
-| **P1-14** | `TDMA_NULL_frame_init` semantics changed. Original: *prepare* the NULL/sync template (sent only when the client's slot arrives and no data is pending). Port: **enqueue a frame every call** (ACK, disconnect, timeout, CLI). | `task_tdma.c:658-663` | Restore "prepare template" semantics. The TX decision picks it at slot time. |
+| ⚠️ **P1-13** | **PARTIAL v1.9.0:** Signaling TX building is serialised by a mutex (signaling task vs. radio task), `TDMA_NULL_frame_init` builds under a short critical section, producers into the TX FIFO are serialised. Posting RX signaling events to the signaling task was not done. — *Was:* **Shared TX scratch buffers across tasks**: `TX_signal_frame_raw/TX_signal_frame_point/loc_data` are used by the Signaling task (periodic) **and** the Radio task (`Signaling_ProcessRxFrame` → connect ACK/NACK → `TXAddEntry/FramePush`). `TX_TDMA_intern_data` is written by TDMA (master alloc) and by any caller of `TDMA_QueueNullFrame` (signaling, radio, CLI). In the original all of this ran in one context (main loop + ISRs with a defined order). | `task_signaling.c:51-62`, `task_tdma.c:314-319,626-630` | Signaling RX should *post* events to the signaling task (queue), not build frames in the radio task. Guard `TX_TDMA_intern_data` or keep it radio-owned. |
+| ✅ **P1-14** | **DONE v1.9.0:** `TDMA_NULL_frame_init()` only *prepares* the template in `TX_TDMA_intern_data`; the TX decision sends it when the slot arrives and no data is queued. — *Was:* `TDMA_NULL_frame_init` semantics changed. Original: *prepare* the NULL/sync template (sent only when the client's slot arrives and no data is pending). Port: **enqueue a frame every call** (ACK, disconnect, timeout, CLI). | `task_tdma.c:658-663` | Restore "prepare template" semantics. The TX decision picks it at slot time. |
 
 ### P2 — Functional regressions and robustness
 
 | ID | Finding | Location | Fix |
 |---|---|---|---|
-| **P2-1** | **RX FIFO indices are `uint16_t`**, and "has data" is `last_received > RD_point`. After 64 KiB of received bytes `WR/last_received` wrap below `RD`, and the **radio RX stalls permanently** (the original's 32-bit indices make it 4 GiB). | `app_common.c:66-68`, `task_radio_combined.c:302` | 32-bit indices, or test `(uint16_t)(last_received - RD_point) != 0`. |
-| **P2-2** | TX buffering: a 4-entry queue of 392 B structs (≈1.5 KB) vs. the original 128×128 B internal + 1024×128 B SRAM FIFO with priorities (110/120 and 950/1000 thresholds). A 1500 B IP packet needs 6 segments, so `SegmentAndPush` **sends a partial packet** (first 4 segments) and breaks. The original checks `TX_FIFO_full_global(1)` **before** segmenting (all-or-nothing). Signaling gets no priority headroom. | `app_common.h:49`, `task_ethernet.c:539-607` | Restore the original FIFO, sizes and admission rule; signaling uses priority 0. |
-| **P2-3** | No stale-frame purge (`Radio_purge_old_frames`, `CONF_Tx_rframe_timeout`); the timer-coarse byte is never written (`timestamp = 0`). Old uplink data is transmitted seconds late after congestion. | `task_ethernet.c:589` | Restore the timer byte and purge on TX decide. |
+| ✅ **P2-1** | **DONE v1.9.0:** 32-bit indices, signed-difference "has data" test. — *Was:* **RX FIFO indices are `uint16_t`**, and "has data" is `last_received > RD_point`. After 64 KiB of received bytes `WR/last_received` wrap below `RD`, and the **radio RX stalls permanently** (the original's 32-bit indices make it 4 GiB). | `app_common.c:66-68`, `task_radio_combined.c:302` | 32-bit indices, or test `(uint16_t)(last_received - RD_point) != 0`. |
+| ⚠️ **P2-2** | **PARTIAL v1.9.0:** Ring-buffer TX FIFO (6 KB SRAM2, 128-byte block accounting, signaling reserve, all-or-nothing admission, `Radio_TxFifoFull(priority)`). The 128 KB external-SRAM spill of the original was not ported, so capacity is ~16 full frames. — *Was:* TX buffering: a 4-entry queue of 392 B structs (≈1.5 KB) vs. the original 128×128 B internal + 1024×128 B SRAM FIFO with priorities (110/120 and 950/1000 thresholds). A 1500 B IP packet needs 6 segments, so `SegmentAndPush` **sends a partial packet** (first 4 segments) and breaks. The original checks `TX_FIFO_full_global(1)` **before** segmenting (all-or-nothing). Signaling gets no priority headroom. | `app_common.h:49`, `task_ethernet.c:539-607` | Restore the original FIFO, sizes and admission rule; signaling uses priority 0. |
+| ✅ **P2-3** | **DONE v1.9.0:** Timer-coarse byte written by every producer; `txf_purge_old()` drops frames older than `CONF_Tx_rframe_timeout` at TX decide (modular 8-bit age). — *Was:* No stale-frame purge (`Radio_purge_old_frames`, `CONF_Tx_rframe_timeout`); the timer-coarse byte is never written (`timestamp = 0`). Old uplink data is transmitted seconds late after congestion. | `task_ethernet.c:589` | Restore the timer byte and purge on TX decide. |
 | **P2-4** | Reassembly has no bound: 8 segments × 252 + 14 = 2030 B into a 1600 B **heap** buffer. A malformed but FEC-valid sequence (or interference) corrupts the heap. Same latent issue in the original (static buffer), but now it hits heap metadata. | `task_radio_combined.c:416-424` | `if (size_received[LID] + 14 + segment_size > buf_size) { size_received[LID]=0; break; }` |
 | **P2-5** | RSSI/BER statistics never updated (`radio_save_RSSI_BER` not ported). WHOIS from the master reports RSSI from `radio_addr_table_RSSI` (always 0); the client reports `downlink_RSSI/BER` (never written). The original uses `G_*` filtered values. Two parallel arrays exist. | `task_signaling.c:722-735`, `app_common.c:53-54,116-123` | Port `radio_save_RSSI_BER`; delete the duplicate arrays. |
 | **P2-6** | FDD: master-up raw forwarding (`FDDup_RX_FIFO_dequeue` → `FDD_SOCKET`) and the `G_FDD_trig` pin/IRQ aren't ported. `InjectFDDDownlink` writes at SRAM offset 0 *over the live RX FIFO*, resets `RD_point` without the original's 4-byte timer prefix handling, and posts an event that makes the radio task **read the Si4463 FIFO**. | `task_ethernet.c:389-412` | Port FDD as in `L1L2_radio.cpp:37-70` with an internal RX FIFO. |
@@ -296,10 +312,10 @@ This keeps protocol behavior identical to the reference by construction, and con
 
 ## 6. Suggested order of work
 
-> **Status 2026-12-05 (v1.8.2): item 1 is DONE** (P0-2, P0-3, P0-10, P0-11, P0-12, P0-13, P0-17 — see ✅ markers). Items 2-5 open. The RF link still does not work until item 2 (radio core) is done.
+> **Status 2026-12-05 (v1.9.0): items 1 and 2 are DONE in code** (see ✅ markers). Item 2 has only been build-tested and unit-tested for FEC on a host; it needs the bench validation of §7 before it can be called working. Items 3-5 are open (the LAN side still cannot bridge frames until item 3).
 
 1. ✅ **DONE — Bring-up blockers:** P0-11 (HAL timebase), P0-2, P0-3, P0-10, P0-12, P0-13, P0-17. After these, boot is stable and the management plane (serial, telnet, SNMP) works.
-2. **Radio core per §5:** P0-1, P0-4…P0-9, P0-16, plus P1-1…P1-6, P1-9, P1-10, P1-13, P1-14, P2-1…P2-3.
+2. ✅ **DONE (v1.9.0, bench validation pending) — Radio core per §5:** P0-1, P0-4…P0-9, P0-16, P1-1…P1-5, P1-9, P1-10, P1-14, P2-1, P2-3. **Partial:** P1-6 (config-load defaults → item 4), P1-13 (mutex-serialised, no event queue), P2-2 (no external-SRAM spill). Known gaps: FDD-up UDP forwarding is a hook (`Eth_FddUpSendRaw`, no-op), `RADIO_ADDR_TABLE_SIZE` is still 4 (heap), 2 m tables not built.
 3. **Ethernet bridging:** P0-14, P0-15, P1-12.
 4. **Config / identity:** P1-7, P1-8, P2-9, P2-10.
 5. **Robustness:** remaining P2, then P3.

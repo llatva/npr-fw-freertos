@@ -40,7 +40,7 @@ extern "C" {
 
 /* Active RX FIFO size - always external since SRAM is mandatory */
 extern uint16_t RX_FIFO_SIZE_ACTIVE;
-#define RX_FIFO_SIZE RX_FIFO_SIZE_EXTERNAL  /* Internal (SRAM2) RX FIFO is always 2KB, used when no external SRAM is fitted */
+#define RX_FIFO_SIZE RX_FIFO_SIZE_EXTERNAL  /* RX FIFO lives in SRAM2 (2KB, power of two) */
 #define RX_FIFO_MASK (RX_FIFO_SIZE - 1)
 
 /* Queue sizes - always use external sizes (SRAM mandatory) */
@@ -160,15 +160,12 @@ extern volatile uint8_t is_telnet_routed;       /* Telnet traffic routing flag *
 extern volatile uint8_t my_client_radio_connexion_state;
 extern uint8_t my_radio_client_ID;  /* This client's radio address (0-15) */
 
-/* RX FIFO (circular buffer for radio reception) */
+/* RX FIFO: SPSC ring written by the radio ISR, read by the radio task.
+ * Indices are free-running 32-bit counters (use & RX_FIFO_MASK to index). */
 extern uint8_t RX_FIFO_data[RX_FIFO_SIZE];
-extern volatile uint16_t RX_FIFO_WR_point;
-extern volatile uint16_t RX_FIFO_RD_point;
-extern volatile uint16_t RX_FIFO_last_received;
-extern volatile uint16_t RX_size_remaining;
-
-/* External SRAM configuration */
-#define SRAM_RX_FIFO_BASE_ADDR  0x00000000  /* RX FIFO starts at address 0 in SRAM */
+extern volatile uint32_t RX_FIFO_WR_point;
+extern volatile uint32_t RX_FIFO_RD_point;
+extern volatile uint32_t RX_FIFO_last_received;   /* WR index at the end of the last complete frame */
 
 /* TDMA timing */
 extern volatile uint32_t TDMA_slave_last_master_top;
@@ -188,6 +185,19 @@ extern uint32_t CONF_TDMA_slot_margin;
 extern uint32_t CONF_TR_margain;
 extern uint32_t CONF_TA_margain;
 extern uint32_t CONF_delay_prepTX1_2_TX;
+
+/* Per-modulation radio constants (set by Radio_ConfigureAll, see radio_core.c) */
+extern uint32_t CONF_preamble_duration_for_decide;
+extern uint32_t CONF_byte_duration;
+extern uint32_t CONF_additional_preamble;
+extern uint8_t  CONF_preamble_TX_long;
+extern uint8_t  CONF_preamble_TX_short;
+extern int      CONF_Tx_rframe_timeout;
+extern uint32_t CONF_radio_timeout;
+extern volatile uint32_t last_rframe_seen;          /* µs timestamp of the last valid RX frame */
+extern volatile uint8_t  slave_new_burst_tx_pending;
+extern volatile uint32_t time_next_TX_slave;
+extern volatile uint32_t RX_top_FDD_up_counter;
 
 /* TDMA TX buffers */
 extern uint8_t TX_TDMA_intern_data[400];             /* TDMA allocation frame buffer */
@@ -253,43 +263,10 @@ uint16_t GetActiveEthernetPacketDataSize(void);
  */
 uint32_t GetMicrosecondTimer(void);
 
-/** @brief Queue a payload for radio TX (stack-light, multi-task safe). */
-BaseType_t RadioTx_Enqueue(const uint8_t *payload, uint16_t length);
-
 /**
  * @brief Initialize global variables
  */
 void InitializeGlobalVariables(void);
-
-/**
- * @brief Write data to RX FIFO (handles internal RAM or external SRAM)
- * @param offset Offset in RX FIFO buffer
- * @param data Pointer to data to write
- * @param length Length of data to write
- */
-void RX_FIFO_Write(uint16_t offset, const uint8_t *data, uint16_t length);
-
-/**
- * @brief Read data from RX FIFO (handles internal RAM or external SRAM)
- * @param offset Offset in RX FIFO buffer
- * @param data Pointer to buffer to read into
- * @param length Length of data to read
- */
-void RX_FIFO_Read(uint16_t offset, uint8_t *data, uint16_t length);
-
-/**
- * @brief Write single byte to RX FIFO
- * @param offset Offset in RX FIFO buffer
- * @param byte Byte to write
- */
-void RX_FIFO_WriteByte(uint16_t offset, uint8_t byte);
-
-/**
- * @brief Read single byte from RX FIFO
- * @param offset Offset in RX FIFO buffer
- * @return Byte read from FIFO
- */
-uint8_t RX_FIFO_ReadByte(uint16_t offset);
 
 #ifdef __cplusplus
 }

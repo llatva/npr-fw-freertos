@@ -89,13 +89,13 @@ Priority 0: IDLE             - FreeRTOS idle task (configMINIMAL_STACK_SIZE)
 ```
 
 **Task Consolidation**: Original design had 12+ separate tasks. Current implementation combines:
-- RadioISR + RadioProcessing → **Radio Combined** (saves 1 TCB + 1 stack)
+- RadioISR + RadioProcessing → **Radio RX task** (the Si4463 ISR state machine itself lives in `radio_core.c`)
 - EthernetRX + EthernetTX → **Ethernet** (saves 1 TCB + 1 stack)
 - Redundant network management stubs → **Archived** (saves 3 TCBs + stacks)
 
 **Data Flow Architecture**: 
-- **TX Path (Ethernet→Radio)**: Ethernet task segments IPv4 packets → xRadioTxQueue → Radio task FEC encodes → SI4463 TX FIFO
-- **RX Path (Radio→IPv4)**: Radio ISR → xRadioISRQueue → Radio task FEC decodes, reassembles → xEthernetTxQueue → W5500
+- **TX Path (Ethernet→Radio)**: Ethernet task `Radio_SegmentAndPush()` (segment + FEC) → TX frame FIFO → TIM2/EXTI ISR state machine (`radio_core.c`, TDMA slots) → SI4463 TX FIFO
+- **RX Path (Radio→IPv4)**: EXTI3 ISR streams the SI4463 FIFO into the RX FIFO → Radio RX task FEC decodes, reassembles → xEthernetTxQueue → W5500
 
 **CLI Code Reuse**: Telnet and Serial CLI tasks share a common command processing library (`cli_commands.c/h`), eliminating code duplication and ensuring consistent behavior across both interfaces.
 
@@ -351,11 +351,12 @@ Application/
 ├── Memory/          - External SRAM and flash configuration
 │   ├── ext_sram_driver.h/c
 │   └── config_flash.h/c
-├── Radio/           - SI4463 radio driver
-│   ├── si4463_driver.h/c
+├── Radio/           - SI4463 radio core (ISR-driven RX/TX/TDMA timers)
+│   ├── radio_core.h/c
+│   └── SI4463_config/      - per-modulation Si4463 register tables
 └── Tasks/           - FreeRTOS task implementations
-    ├── task_radio_combined.c   - Combined radio ISR + processing
-    ├── task_tdma.c             - TDMA coordinator
+    ├── task_radio_combined.c   - Radio RX task (FEC decode, reassembly, dispatch) + TX segmentation
+    ├── task_tdma.c             - TDMA algorithm (allocation, TA, slots) + radio housekeeping task
     ├── task_ethernet.c         - Combined Ethernet RX + TX
     ├── task_signaling.c        - Network signaling
     ├── task_networkmgmt.c      - Combined DHCP/ARP + SNMP
@@ -458,8 +459,7 @@ FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 - **FDD Downlink Packet Handling** (TODO-9): UDP port 6716 injection into radio RX path
   - Detects UDP packets to modem's IP on port 6716 in master FDD mode
   - Extracts UDP payload containing raw radio packet data
-  - Injects payload into RX FIFO via `RX_FIFO_Write()`
-  - Notifies radio task via `xRadioISRQueue` to process injected packet
+  - Injects payload into the RX FIFO (`Radio_InjectRawFrame()`) and notifies the radio task
   - Added `InjectFDDDownlink()` function with proper error checking
   - Modified `ProcessIPv4Packet()` to handle FDD downlink before normal routing
 - **FDD Operation**: Allows master modem in FDD (Frequency Division Duplex) mode to receive downlink packets via Ethernet from another modem that's receiving them on a different frequency
@@ -591,11 +591,22 @@ FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 We conducted a deep security execution review (`REVIEW.md`). The firmware correctly patches the following hardware/memory optimizations: internally resizing packets avoiding Ethernet packet 1500-byte truncations; enforcing the Memory Map alias rules ensuring that `_estack` doesn't bleed into `SRAM2`; and creating ISR deadlock-proof `syscalls` handlers.
 Enjoy a safer Boot sequence!
 
+### 2026-12-05: v1.9.0 - Radio core (REVIEW-OPUS.md work-order item 2)
+- **New `Application/Radio/radio_core.c`**: ISR-driven port of `SI4463.cpp` - RX_IT/HW_TX_IT, `prepa_TX_1/2`, `decide_new_TX_or_not`, TX↔RX transitions, mbed `Timeout`s mapped to TIM2 compare channels, EXTI3 + TIM2 at priority 5, SPI1 owned by the ISR domain (direct register access)
+- Si4463 bring-up: SDN sequence, per-modulation register tables + TDMA/preamble constants, sync word from network ID, PA power, frequency/VCO hop commands, FDD trigger pin; `Radio_On/Off/TxTest`, safe-apply reconfiguration from the CLI; 30 s temperature supervision with off→configure→restart recalibration
+- On-air frame format fixed (`[len][TDMA byte][FEC]`, +90 length offset); RX FIFO is a 32-bit-indexed ring in SRAM2 (no external SRAM, no mutexes); RX frames that do not fit are dropped cleanly
+- TX frame FIFO (6 KB ring, 128-byte block accounting, signaling priority headroom, stale-frame purge, all-or-nothing admission); `Radio_SegmentAndPush()` replaces the xRadioTxQueue path
+- `task_tdma.c` rewritten as a port of `TDMA.cpp` (allocation, slot timing, TA measurement/IIR, TDMA byte, multiframe masks, slave timeout); frame counter, up2date decay and connection-state bugs removed
+- Signaling: TX frames built in the original `[timer][len][TDMA][FEC]` format, signaling TX/RX serialised by a mutex, period re-read each cycle (set by the modulation)
+- Removed: `xRadioISRQueue`, `xRadioTxQueue`, `si4463_driver.c` (moved to `Application/archive/`), monitor-task temperature code (now in the TDMA housekeeping task)
+- HAL tick priority 4, TIM2 IRQ priority 5
+- **Not hardware-validated yet** (no radio hardware in this session): build and host-side FEC round-trip test only. Open: FDD-up UDP forwarding hook (`Eth_FddUpSendRaw`), `RADIO_ADDR_TABLE_SIZE` still 4, external-SRAM TX spill, Ethernet/MACRAW fixes (item 3)
+
 ### 2026-12-05: v1.8.2 - Bring-up fixes from REVIEW-OPUS.md (work-order item 1)
 - HAL tick moved to TIM6 (SysTick left to FreeRTOS); `HAL_Delay`/UART timeouts work
 - GPIO map fixed (W5500 CS, connected LED, PTT_PA, FDD trigger on GPIOA); SI4463 nIRQ enabled on EXTI3
 - `GetMicrosecondTimer()` is ISR-safe; task stacks enlarged (Radio/TDMA/Signaling), large stack buffers removed
 - Telnet/SNMP no longer deadlock on the SPI3 mutex
 - External SRAM is optional again (internal SRAM2 RX FIFO fallback); heap 26KB
-- Radio core (RF link) is **not yet fixed** - see REVIEW-OPUS.md work-order items 2+
+- Radio core (RF link) was fixed in v1.9.0
 

@@ -15,6 +15,7 @@
 #include "app_common.h"
 #include "w5500_driver.h"
 #include "fec_codec.h"
+#include "task_radio_combined.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -388,27 +389,12 @@ static void ProcessIPv4Packet(uint8_t *data, uint16_t size)
  */
 static void InjectFDDDownlink(uint8_t *udp_payload, uint16_t payload_size)
 {
-    RadioISREvent_t event;
-    
-    /* Sanity check: payload should contain at least frame_timer(3) + RSSI(1) + length(1) = 5 bytes */
-    if (payload_size < 5 || payload_size > 400) {
+    /* Sanity check: frame_timer(3) + RSSI(1) + length(1) + TDMA(1) at least */
+    if (payload_size < 6 || payload_size > 400) {
         printf("FDD downlink: invalid payload size %u\r\n", payload_size);
         return;
     }
-    
-    /* Write payload to RX FIFO starting at offset 0 */
-    RX_FIFO_Write(0, udp_payload, payload_size);
-    
-    /* Reset read pointer and set last_received to trigger processing */
-    RX_FIFO_RD_point = 0;
-    RX_FIFO_last_received = payload_size;
-    
-    /* Notify radio task to process the injected packet */
-    event.event_type = 0;  /* RX event */
-    event.timestamp = HAL_GetTick();
-    xQueueSend(xRadioISRQueue, &event, 0);  /* Non-blocking send */
-    
-    printf("FDD downlink: injected %u bytes into RX FIFO\r\n", payload_size);
+    Radio_InjectRawFrame(udp_payload, payload_size);
 }
 
 /**
@@ -522,91 +508,10 @@ static uint8_t LookupClientIDFromIP(uint32_t ip_addr)
  */
 static void SegmentAndPush(const uint8_t *data_unsegmented, int total_size, uint8_t client_addr, uint8_t protocol)
 {
-    static uint8_t packet_counter = 0;
-    uint8_t segment_counter = 0;
-    uint8_t segmenter_byte;
-    uint8_t is_last_segment;
-    int size_remaining;
-    int segment_size;
-    int size_to_send;
-    int size_sent = 0;
-    static uint8_t data_wo_FEC[300];
-    static RadioRxPacket_t radio_pkt;
-    int size_w_FEC;
-    int size_wo_FEC;
-    
-    /* Sanity check */
-    if (total_size > 1510 || total_size == 0) {
-        return;  /* Too large or empty */
+    /* Port of segment_and_push(): segmentation, FEC and TX FIFO handling live in the radio module */
+    if (!Radio_SegmentAndPush(data_unsegmented, total_size, client_addr, protocol)) {
+        tx_error_count++;
     }
-    
-    /* Minimum size padding */
-    size_remaining = (total_size < 63) ? 63 : total_size;
-    
-    /* Segment the packet */
-    while (size_remaining > 0) {
-        /* Determine segment size (max 252 bytes data per segment) */
-        if (size_remaining <= 252) {
-            segment_size = size_remaining;
-            is_last_segment = 0x08;  /* Bit 3 set = last segment */
-        } else {
-            segment_size = 252;
-            is_last_segment = 0x00;
-        }
-        
-        /* Minimum segment size is 63 bytes */
-        size_to_send = (segment_size < 63) ? 63 : segment_size;
-        
-        /* Build segmenter byte: [packet_counter(4)][last_flag(1)][0][segment_counter(3)] */
-        segmenter_byte = ((packet_counter & 0x0F) << 4) | is_last_segment | (segment_counter & 0x07);
-        
-        /* Build frame header (3 bytes before data) */
-        data_wo_FEC[0] = client_addr + parity_bit_elab[client_addr & 0x7F];  /* Client address with parity */
-        data_wo_FEC[1] = protocol;         /* Protocol: 0x02 = IPv4 */
-        data_wo_FEC[2] = segmenter_byte;   /* Segmenter byte */
-        
-        /* Copy segment data */
-        if (size_sent < total_size) {
-            memcpy(data_wo_FEC + 3, data_unsegmented + size_sent, 
-                   (size_sent + size_to_send <= total_size) ? size_to_send : (total_size - size_sent));
-            
-            /* Pad if needed */
-            if (size_sent + size_to_send > total_size) {
-                memset(data_wo_FEC + 3 + (total_size - size_sent), 0, size_to_send - (total_size - size_sent));
-            }
-        } else {
-            /* Padding segment */
-            memset(data_wo_FEC + 3, 0, size_to_send);
-        }
-        
-        size_sent += size_to_send;
-        
-        /* FEC encode the segment */
-        size_wo_FEC = size_to_send + 3;  /* +3 for header */
-        size_w_FEC = FEC_Encode(data_wo_FEC, radio_pkt.data, size_wo_FEC);
-        
-        /* Build radio packet */
-        radio_pkt.timestamp = 0;  /* Timestamp not needed for TX */
-        radio_pkt.rssi = 0;       /* RSSI not needed for TX */
-        radio_pkt.length = size_w_FEC;
-        
-        /* Push to radio TX queue (non-blocking) */
-        if (xQueueSend(xRadioTxQueue, &radio_pkt, 0) != pdPASS) {
-            /* Queue full - drop packet */
-            tx_error_count++;
-            break;
-        }
-        
-        size_remaining -= segment_size;
-        segment_counter++;
-        
-        /* Safety limit: max 6 segments per packet (1512 / 252 = 6) */
-        if (segment_counter >= 6) {
-            break;
-        }
-    }
-    
-    packet_counter++;
 }
 
 /**

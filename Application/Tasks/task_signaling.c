@@ -22,7 +22,7 @@
 
 #include "app_common.h"
 #include "fec_codec.h"
-#include "si4463_driver.h"
+#include "radio_core.h"
 #include "w5500_driver.h"
 #include "task_tdma.h"
 #include "task_dhcp_arp.h"
@@ -45,12 +45,11 @@
 
 /* Private variables ---------------------------------------------------------*/
 static SignalingStats_t stats = {0};
-static SI4463_Context_t *hsi4463 = NULL;  /* SI4463 radio context */
+static SemaphoreHandle_t sig_mutex = NULL;     /* serialises TX frame building (signaling task vs radio task) */
 
 // Signaling frame buffers
 static uint8_t rframe_TX[MAX_RFRAME_SIZE];
 static uint8_t TX_signal_frame_raw[MAX_SIGNALING_FRAME_SIZE];
-static uint8_t TX_signal_frame_FEC[MAX_FEC_ENCODED_SIZE];  /* FEC encoded buffer */
 static int TX_signal_frame_point = 0;
 
 // Client state machine
@@ -87,7 +86,6 @@ static void Signaling_SingleWhoisTX(uint8_t loc_ID, char *loc_callsign,
 static void Signaling_WhoisTX(void);
 static void Signaling_TXAddEntry(uint8_t *raw_data, int size);
 static void Signaling_FramePush(void);
-static BaseType_t Signaling_QueueFrame(const uint8_t *payload, uint16_t payload_len);
 static void Signaling_PeriodicCall(void);
 
 /* Helper functions ----------------------------------------------------------*/
@@ -117,10 +115,12 @@ static void IP_int2char(uint32_t ip, uint8_t *ip_bytes) {
 /**
  * @brief Initialize Signaling Task
  */
-int SignalingTask_Init(SI4463_Context_t *si4463_ctx) {
-    /* Store SI4463 context */
-    hsi4463 = si4463_ctx;
-    
+int SignalingTask_Init(void) {
+    sig_mutex = xSemaphoreCreateMutex();
+    if (sig_mutex == NULL) {
+        return -1;
+    }
+
     // Reset statistics
     memset(&stats, 0, sizeof(stats));
     
@@ -138,18 +138,19 @@ int SignalingTask_Init(SI4463_Context_t *si4463_ctx) {
  */
 void vSignalingTask(void *argument) {
     TickType_t xLastWakeTime;
-    const TickType_t xPeriod = pdMS_TO_TICKS(SIGNALING_PERIOD_MS);
     
     xLastWakeTime = xTaskGetTickCount();
     
-    printf("[Signaling] Task started, period=%d ms\r\n", SIGNALING_PERIOD_MS);
+    printf("[Signaling] Task started\r\n");
     
     for (;;) {
-        // Wait for next period
-        vTaskDelayUntil(&xLastWakeTime, xPeriod);
+        /* CONF_signaling_period is (re)set by the radio configuration, so read it every cycle */
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(SIGNALING_PERIOD_MS));
         
-        // Call periodic signaling function
-        Signaling_PeriodicCall();
+        if (sig_mutex != NULL && xSemaphoreTake(sig_mutex, portMAX_DELAY) == pdTRUE) {
+            Signaling_PeriodicCall();
+            xSemaphoreGive(sig_mutex);
+        }
     }
 }
 
@@ -168,7 +169,10 @@ void SignalingTask_GetStats(SignalingStats_t *pstats) {
  * @brief Process received signaling frame (called from Radio Processing Task)
  */
 void Signaling_ProcessRxFrame(uint8_t *unFECdata, int unFECsize, int TA_input) {
-    Signaling_FrameExploitation(unFECdata, unFECsize, TA_input);
+    if (sig_mutex != NULL && xSemaphoreTake(sig_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        Signaling_FrameExploitation(unFECdata, unFECsize, TA_input);
+        xSemaphoreGive(sig_mutex);
+    }
     
     taskENTER_CRITICAL();
     stats.frames_processed++;
@@ -770,7 +774,7 @@ static void Signaling_TXAddEntry(uint8_t *raw_data, int size) {
 static void Signaling_FramePush(void) {
     int size_wo_FEC;
     int size_w_FEC;
-    uint16_t payload_len;
+    int rframe_length;
     
     /* Append END flag (0xFF) and size 0x00 */
     TX_signal_frame_raw[TX_signal_frame_point] = 0xFF;
@@ -783,32 +787,30 @@ static void Signaling_FramePush(void) {
         size_wo_FEC = 69;
     }
     
-    /* FEC encode the data */
-    size_w_FEC = FEC_Encode(TX_signal_frame_raw, TX_signal_frame_FEC, size_wo_FEC);
+    /* High-priority check (signaling may use the FIFO reserve kept free for it) */
+    if (Radio_TxFifoFull(0) == 0) {
+        /* rframe = [timer coarse][length][TDMA byte][FEC...] exactly as the original */
+        size_w_FEC = FEC_SizeWithEncoding(size_wo_FEC);
+        rframe_length = size_w_FEC + 1 - RADIO_OFFSET_SIZE;
+        if (rframe_length < 0) {
+            rframe_length = 0;
+        }
+        rframe_TX[0] = (uint8_t)((GetMicrosecondTimer() >> 16) & 0xFF);
+        rframe_TX[1] = (uint8_t)rframe_length;
+        rframe_TX[2] = 0x00;  /* TDMA byte, filled in at TX time */
+        size_w_FEC = FEC_Encode(TX_signal_frame_raw, rframe_TX + 3, size_wo_FEC);
 
-    /* Build TX payload as [TDMA byte][FEC payload]. */
-    rframe_TX[0] = 0x00;  /* TDMA byte for signaling */
-    memcpy(rframe_TX + 1, TX_signal_frame_FEC, size_w_FEC);
-    payload_len = (uint16_t)(size_w_FEC + 1);
-
-    if (Signaling_QueueFrame(rframe_TX, payload_len) != pdPASS) {
-        printf("Signaling TX queue full\r\n");
-    } else {
-        taskENTER_CRITICAL();
-        stats.frames_sent++;
-        taskEXIT_CRITICAL();
+        if (Radio_TxFifoWrite(rframe_TX, (uint16_t)(size_w_FEC + 3)) == 0) {
+            printf("Signaling TX FIFO write failed\r\n");
+        } else {
+            taskENTER_CRITICAL();
+            stats.frames_sent++;
+            taskEXIT_CRITICAL();
+        }
     }
     
     /* Reset frame pointer for next frame */
     TX_signal_frame_point = 0;
-}
-
-static BaseType_t Signaling_QueueFrame(const uint8_t *payload, uint16_t payload_len)
-{
-    if (hsi4463 == NULL) {
-        return pdFAIL;
-    }
-    return RadioTx_Enqueue(payload, payload_len);
 }
 
 /**
@@ -828,14 +830,10 @@ static void Signaling_PeriodicCall(void) {
             Signaling_ConnectReqTX();
             connect_state_machine_counter = 0;
             
-            // Check if need to trigger TX
+            /* Nothing heard from the master for a while: force a TX opportunity (discovery) */
             timer_snapshot = GetMicrosecondTimer();
-            if ((timer_snapshot - TDMA_slave_last_master_top) > CONF_radio_timeout_small) {
-                /* Keep TDMA timing alive and force a radio TX opportunity. */
-                if (CONF_radio.state_ON_OFF && xRadioTxQueue != NULL &&
-                    uxQueueMessagesWaiting(xRadioTxQueue) == 0) {
-                    TDMA_NULL_frame_init(70);
-                }
+            if ((uint32_t)(timer_snapshot - last_rframe_seen) > CONF_radio_timeout_small) {
+                Radio_SchedulePrepaTx1(500000);
             }
         }
         
@@ -859,10 +857,8 @@ static void Signaling_PeriodicCall(void) {
             (time_counter_last_ack > SIGNALING_TIMEOUT_MULTIPLIER)) {
             // Timeout, no ACK received for long time
             my_client_radio_connexion_state = 1;
-            if (xRadioTxQueue != NULL) {
-                /* Flush stale data-plane packets before re-entering connect state. */
-                xQueueReset(xRadioTxQueue);
-            }
+            /* Flush stale data-plane packets before re-entering connect state. */
+            Radio_TxFifoFlush();
             my_radio_client_ID = 0x7E;
             TDMA_NULL_frame_init(70);
             

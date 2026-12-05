@@ -20,30 +20,22 @@
 #include <stdio.h>
 
 /* Private variables ---------------------------------------------------------*/
-static SI4463_Context_t *psi4463 = NULL;
 static MonitorStats_t stats = {0};
 
 /* Low-heap warning threshold in bytes. */
 #define MONITOR_LOW_HEAP_THRESHOLD_BYTES 1024U
 
 /* Private function prototypes -----------------------------------------------*/
-static void CheckTemperature(void);
 static void CheckStackUsage(void);
 static void CheckHeapUsage(void);
 
 /**
  * @brief Initialize Monitor Task
  */
-int MonitorTask_Init(SI4463_Context_t *si4463_ctx)
+int MonitorTask_Init(void)
 {
     BaseType_t result;
-    
-    if (si4463_ctx == NULL) {
-        return -1;
-    }
-    
-    psi4463 = si4463_ctx;
-    
+
     /* Create monitor task */
     result = xTaskCreate(
         vMonitorTask,
@@ -73,9 +65,6 @@ void vMonitorTask(void *argument)
     vTaskDelay(pdMS_TO_TICKS(5000));
     
     for (;;) {
-        /* Check temperature and trigger recalibration if needed */
-        CheckTemperature();
-        
         /* Monitor stack usage */
         CheckStackUsage();
 
@@ -87,43 +76,6 @@ void vMonitorTask(void *argument)
         
         /* Sleep for check period */
         vTaskDelay(pdMS_TO_TICKS(MONITOR_CHECK_PERIOD_MS));
-    }
-}
-
-/**
- * @brief Check radio temperature and trigger recalibration if needed
- */
-static void CheckTemperature(void)
-{
-    uint8_t needs_recal = 0;
-    HAL_StatusTypeDef status;
-    
-    if (psi4463 == NULL) {
-        return;
-    }
-    
-    /* Check if temperature calibration is needed */
-    status = SI4463_CheckTemperatureCalibration(psi4463, &needs_recal);
-    
-    if (status == HAL_OK) {
-        /* Read current temperature for statistics */
-        int16_t temp = SI4463_ReadTemperature(psi4463);
-        if (temp != 0xFFFF) {
-            stats.last_temperature = temp;
-        }
-        
-        if (needs_recal) {
-            /* Temperature changed significantly - recalibration needed */
-            /* Note: SI4463_CheckTemperatureCalibration already updated last_temperature */
-            stats.recal_count++;
-            
-            /* TODO: Implement actual recalibration sequence if needed */
-            /* The SI4463 automatically compensates for temperature changes in most cases */
-            /* Manual recalibration may require reloading configuration or changing state */
-            
-            printf("[Monitor] Temperature recalibration needed (T=%d°C, count=%lu)\r\n", 
-                   temp, stats.recal_count);
-        }
     }
 }
 

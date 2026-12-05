@@ -14,6 +14,7 @@
 #include "stm32l4xx_it.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "radio_core.h"
 
 /******************************************************************************/
 /*           Cortex-M4 Processor Interruption and Exception Handlers          */
@@ -88,7 +89,8 @@ void DebugMon_Handler(void)
   */
 void TIM2_IRQHandler(void)
 {
-  HAL_TIM_IRQHandler(&htim2);
+  Radio_TimerIRQ();            /* CC1..CC4 = former mbed Timeouts (flags cleared there) */
+  HAL_TIM_IRQHandler(&htim2);  /* update/overflow */
 }
 
 /**
@@ -102,6 +104,11 @@ void EXTI3_IRQHandler(void)
 /**
   * @brief This function handles EXTI line[9:5] interrupts (W5500).
   */
+void EXTI15_10_IRQHandler(void)
+{
+  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_10);   /* FDD trigger (master FDD up) */
+}
+
 void EXTI9_5_IRQHandler(void)
 {
   HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_8);

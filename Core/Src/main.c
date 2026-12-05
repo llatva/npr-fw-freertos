@@ -39,7 +39,7 @@
 #include "task_serial_cli.h"
 #include "task_monitor.h"
 #include "w5500_driver.h"
-#include "si4463_driver.h"
+#include "radio_core.h"
 #include "ext_sram_driver.h"
 #include "config_flash.h"
 #include "watchdog.h"
@@ -60,7 +60,6 @@ TIM_HandleTypeDef htim2;  /* TDMA timing (1 MHz) */
 UART_HandleTypeDef huart2; /* Debug UART */
 
 /* Driver handles (global so they can be accessed from other modules) */
-static SI4463_Context_t hsi4463;
 static W5500_Context_t hw5500;
 ExtSRAM_Context_t hsram;  /* Non-static so it can be accessed from app_common.c */
 
@@ -78,8 +77,6 @@ TaskHandle_t xSerialCLITask = NULL;
 TaskHandle_t xWatchdogTask = NULL;
 
 // Queue handles
-QueueHandle_t xRadioISRQueue = NULL;
-QueueHandle_t xRadioTxQueue = NULL;
 QueueHandle_t xEthernetTxQueue = NULL;
 
 // Mutex handles
@@ -227,23 +224,11 @@ int main(void)
            (int)sram_init_status, (int)sram_test_status);
   }
 
-  /* Queue sizes (independent of external SRAM presence) */
-  uint8_t radio_tx_queue_size = RADIO_TX_QUEUE_SIZE_EXTERNAL;
+  /* Radio RX/TX paths use lock-free FIFOs owned by radio_core.c (no FreeRTOS queues) */
   uint8_t eth_tx_queue_size = ETHERNET_TX_QUEUE_SIZE_EXTERNAL;
-  
-    printf("Boot: Creating queues (RadioTx=%d, EthTx=%d)...\r\n", 
-      radio_tx_queue_size, eth_tx_queue_size);
-  
-  xRadioISRQueue = xQueueCreate(RADIO_ISR_QUEUE_SIZE, sizeof(RadioISREvent_t));
-  if (xRadioISRQueue == NULL) {
-    printf("FATAL: Failed to create RadioISR queue!\r\n");
-    Error_Handler();
-  }
-  xRadioTxQueue = xQueueCreate(radio_tx_queue_size, sizeof(RadioRxPacket_t));
-  if (xRadioTxQueue == NULL) {
-    printf("FATAL: Failed to create RadioTx queue!\r\n");
-    Error_Handler();
-  }
+
+  printf("Boot: Creating queues (EthTx=%d)...\r\n", eth_tx_queue_size);
+
   xEthernetTxQueue = xQueueCreate(eth_tx_queue_size, sizeof(EthernetPacket_t));
   if (xEthernetTxQueue == NULL) {
     printf("FATAL: Failed to create EthernetTx queue!\r\n");
@@ -270,16 +255,6 @@ int main(void)
     printf("Boot: Using factory defaults\r\n");
   }
 
-  /* SI4463 Radio configuration */
-  hsi4463.hspi = &hspi1;
-  hsi4463.cs_port = GPIOA;
-  hsi4463.cs_pin = GPIO_PIN_4;
-  hsi4463.sdn_port = GPIOA;
-  hsi4463.sdn_pin = GPIO_PIN_1;
-  hsi4463.int_port = GPIOA;
-  hsi4463.int_pin = GPIO_PIN_3;
-  hsi4463.spi_mutex = xSPI1Mutex;
-  
   /* W5500 Ethernet configuration */
   hw5500.hspi = &hspi3;
   hw5500.cs_port = GPIOA;
@@ -314,15 +289,11 @@ int main(void)
     #endif
   }
   
-  printf("Boot: Initializing SI4463...\r\n");
-  HAL_StatusTypeDef si4463_status = SI4463_Init(&hsi4463);
-  if (si4463_status != HAL_OK) {
-    printf("WARNING: SI4463 init failed (not present?)\r\n");
-    /* Don't call Error_Handler - allow boot to continue for debugging */
-  } else {
-    printf("Boot: SI4463 OK\r\n");
-  }
-  
+  /* Radio core: direct-register SPI1, TIM2 compare channels, EXTI3. The Si4463 itself is
+   * reset and configured by the TDMA task once the scheduler runs (blocking, ~1.5 s). */
+  printf("Boot: Initializing radio core...\r\n");
+  Radio_CoreInit();
+
   /* External SRAM already initialized earlier */
   /* This was moved before queue creation to determine buffer sizes */
   
@@ -330,13 +301,13 @@ int main(void)
   printf("Boot: Initializing task modules...\r\n");
   
   printf("  - RadioISRTask_Init...\r\n");
-  RadioTask_Init(&hsi4463, &hw5500);
+  RadioTask_Init(&hw5500);
   
   printf("  - TDMATask_Init...\r\n");
-  TDMATask_Init(&hsi4463);
+  TDMATask_Init();
   
   printf("  - SignalingTask_Init...\r\n");
-  SignalingTask_Init(&hsi4463);
+  SignalingTask_Init();
   
   printf("  - EthernetTask_Init...\r\n");
   EthernetTask_Init(&hw5500);
@@ -353,7 +324,7 @@ int main(void)
   SerialCLI_Init(&huart2);
   
   printf("  - MonitorTask_Init...\r\n");
-  MonitorTask_Init(&hsi4463);
+  MonitorTask_Init();
   
   printf("Boot: Task modules initialized\r\n");
 
@@ -366,7 +337,7 @@ int main(void)
     printf("FATAL: Failed to create Radio task!\r\n");
     Error_Handler();
   }
-  if (xTaskCreate(vTDMATask, "TDMA", 256, NULL, PRIORITY_TDMA, &xTDMATask) != pdPASS) {
+  if (xTaskCreate(vTDMATask, "TDMA", 320, NULL, PRIORITY_TDMA, &xTDMATask) != pdPASS) {
     printf("FATAL: Failed to create TDMA task!\r\n");
     Error_Handler();
   }

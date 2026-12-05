@@ -53,7 +53,7 @@ int FEC_Encode(const uint8_t *data_in, uint8_t *data_out, int size_in);
  * @return Decoded size (0 if unrecoverable error >1 field corrupted)
  * 
  * @note Reads from global RX_FIFO_data starting at RX_FIFO_RD_point
- *       Advances RX_FIFO_RD_point by size_in on success
+ *       Advances RX_FIFO_RD_point by size_in (also on failure)
  *       Can recover from single field corruption using XOR reconstruction
  */
 int FEC_Decode(uint8_t *data_out, int size_in, uint32_t *micro_BER);

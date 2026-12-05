@@ -21,7 +21,6 @@ extern "C" {
 
 /* Includes ------------------------------------------------------------------*/
 #include <stdint.h>
-#include "si4463_driver.h"
 
 /* Exported constants --------------------------------------------------------*/
 #define MONITOR_TASK_STACK_SIZE    (128)  /* 128 words = 512 bytes */
@@ -46,10 +45,9 @@ typedef struct {
 
 /**
  * @brief Initialize Monitor Task
- * @param si4463_ctx Pointer to SI4463 driver context
  * @retval 0 on success, -1 on error
  */
-int MonitorTask_Init(SI4463_Context_t *si4463_ctx);
+int MonitorTask_Init(void);
 
 /**
  * @brief Monitor Task main function

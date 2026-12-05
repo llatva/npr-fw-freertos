@@ -117,120 +117,69 @@ int FEC_Encode(const uint8_t *data_in, uint8_t *data_out, int size_in)
 }
 
 /**
- * @brief Decode FEC-encoded data from RX FIFO
- * 
- * Reads from global RX_FIFO_data starting at RX_FIFO_RD_point.
- * Can recover from single-field corruption using XOR reconstruction.
- * Advances RX_FIFO_RD_point on success.
+ * @brief Decode FEC-encoded data from the RX FIFO
+ *
+ * Reads from RX_FIFO_data starting at RX_FIFO_RD_point (free-running index, masked
+ * on access). Can recover from single-field corruption using XOR reconstruction.
+ * Always advances RX_FIFO_RD_point by size_in (as the original), also on failure.
  */
+#define RXB(off)  (RX_FIFO_data[(base_ptr + (uint32_t)(off)) & RX_FIFO_MASK])
+
 int FEC_Decode(uint8_t *data_out, int size_in, uint32_t *micro_BER)
 {
 	int size_out;
 	int size_single_bloc;
 	int size_single_bloc_pl1;
-	uint16_t fifo_size;
 	uint8_t CRC_check_1, CRC_check_2, CRC_check_3, CRC_check_4;
-	uint8_t data_temp;
 	uint32_t nb_errors;
 	int i;
-	uint16_t base_ptr;
-	
+	uint32_t base_ptr = RX_FIFO_RD_point;
+
 	if (data_out == NULL || micro_BER == NULL || size_in < 4) {
 		if (micro_BER) *micro_BER = 0;
+		if (size_in > 0) RX_FIFO_RD_point = base_ptr + (uint32_t)size_in;
 		return 0;
 	}
 
-	fifo_size = GetActiveRxFifoSize();
-	if (fifo_size == 0) {
-		*micro_BER = 0;
-		return 0;
-	}
-
-	base_ptr = RX_FIFO_RD_point;
-	
 	/* Each encoded block has size_single_bloc data bytes + 1 CRC byte */
 	size_single_bloc_pl1 = size_in / 4;
 	size_single_bloc = size_single_bloc_pl1 - 1;
-	
-	/* Compute CRC for each of the 4 fields */
-	CRC_check_1 = 0;
-	CRC_check_2 = 0;
-	CRC_check_3 = 0;
-	CRC_check_4 = 0;
-	
+
+	CRC_check_1 = CRC_check_2 = CRC_check_3 = CRC_check_4 = 0;
 	for (i = 0; i < size_single_bloc_pl1; i++) {
-		CRC_check_1 ^= RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
-		CRC_check_2 ^= RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
-		CRC_check_3 ^= RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
-		CRC_check_4 ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
+		CRC_check_1 ^= RXB(i);
+		CRC_check_2 ^= RXB(size_single_bloc_pl1 + i);
+		CRC_check_3 ^= RXB(2 * size_single_bloc_pl1 + i);
+		CRC_check_4 ^= RXB(3 * size_single_bloc_pl1 + i);
 	}
-	
-	/* Count corrupted fields */
+
 	nb_errors = 0;
 	if (CRC_check_1 != 0) nb_errors++;
 	if (CRC_check_2 != 0) nb_errors++;
 	if (CRC_check_3 != 0) nb_errors++;
 	if (CRC_check_4 != 0) nb_errors++;
-	
 	*micro_BER = nb_errors;
-	
-	/* Can only recover if ≤1 field is corrupted */
+
 	if (nb_errors > 1) {
-		size_out = 0;  /* Unrecoverable error */
+		size_out = 0;  /* unrecoverable */
 	} else {
 		size_out = 3 * size_single_bloc;
-		
-		/* FIELD 1: decode or reconstruct */
-		if (CRC_check_1 == 0) {
-			/* Field 1 OK - copy directly */
-			for (i = 0; i < size_single_bloc; i++) {
-				data_out[i] = RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
-			}
-		} else {
-			/* Field 1 corrupted - reconstruct from fields 2, 3, 4 */
-			for (i = 0; i < size_single_bloc; i++) {
-				data_temp  = RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
-				data_temp ^= RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
-				data_temp ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
-				data_out[i] = data_temp;
-			}
-		}
-		
-		/* FIELD 2: decode or reconstruct */
-		if (CRC_check_2 == 0) {
-			/* Field 2 OK */
-			for (i = 0; i < size_single_bloc; i++) {
-				data_out[size_single_bloc + i] = RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
-			}
-		} else {
-			/* Field 2 corrupted - reconstruct from fields 1, 3, 4 */
-			for (i = 0; i < size_single_bloc; i++) {
-				data_temp  = RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
-				data_temp ^= RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
-				data_temp ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
-				data_out[size_single_bloc + i] = data_temp;
-			}
-		}
-		
-		/* FIELD 3: decode or reconstruct */
-		if (CRC_check_3 == 0) {
-			/* Field 3 OK */
-			for (i = 0; i < size_single_bloc; i++) {
-				data_out[2 * size_single_bloc + i] = RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
-			}
-		} else {
-			/* Field 3 corrupted - reconstruct from fields 1, 2, 4 */
-			for (i = 0; i < size_single_bloc; i++) {
-				data_temp  = RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
-				data_temp ^= RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
-				data_temp ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
-				data_out[2 * size_single_bloc + i] = data_temp;
-			}
+		for (i = 0; i < size_single_bloc; i++) {
+			/* field 1 (reconstructed from 2^3^4 when its CRC failed) */
+			data_out[i] = (CRC_check_1 == 0)
+				? RXB(i)
+				: (uint8_t)(RXB(size_single_bloc_pl1 + i) ^ RXB(2 * size_single_bloc_pl1 + i) ^ RXB(3 * size_single_bloc_pl1 + i));
+			/* field 2 (1^3^4) */
+			data_out[size_single_bloc + i] = (CRC_check_2 == 0)
+				? RXB(size_single_bloc_pl1 + i)
+				: (uint8_t)(RXB(i) ^ RXB(2 * size_single_bloc_pl1 + i) ^ RXB(3 * size_single_bloc_pl1 + i));
+			/* field 3 (1^2^4) */
+			data_out[2 * size_single_bloc + i] = (CRC_check_3 == 0)
+				? RXB(2 * size_single_bloc_pl1 + i)
+				: (uint8_t)(RXB(i) ^ RXB(size_single_bloc_pl1 + i) ^ RXB(3 * size_single_bloc_pl1 + i));
 		}
 	}
-	
-	/* Advance read pointer */
-	RX_FIFO_RD_point = RX_FIFO_RD_point + size_in;
-	
+
+	RX_FIFO_RD_point = base_ptr + (uint32_t)size_in;
 	return size_out;
 }

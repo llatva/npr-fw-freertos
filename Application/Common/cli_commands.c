@@ -10,6 +10,7 @@
 #include "app_common.h"
 #include "config_flash.h"
 #include "task_radio_combined.h"
+#include "radio_core.h"
 #include "task_monitor.h"
 #include "task_tdma.h"
 #include "task_dhcp_arp.h"
@@ -119,11 +120,9 @@ static void CLI_ApplySetSideEffects(uint32_t flags, char *buffer, uint16_t buffe
     }
 
     if ((flags & CLI_SET_APPLY_RADIO_QUEUE_RESET) != 0U) {
-        if (xRadioTxQueue != NULL) {
-            /* Drop stale payloads that were built for old config to avoid mixed-parameter TX bursts. */
-            xQueueReset(xRadioTxQueue);
-            CLI_AppendText(buffer, buffer_size, len, "Radio TX queue flushed.\r\n");
-        }
+        /* Drop stale frames that were built for old config to avoid mixed-parameter TX bursts. */
+        Radio_TxFifoFlush();
+        CLI_AppendText(buffer, buffer_size, len, "Radio TX queue flushed.\r\n");
     }
 
     if ((flags & CLI_SET_APPLY_CLIENT_RECONNECT) != 0U) {
@@ -134,8 +133,11 @@ static void CLI_ApplySetSideEffects(uint32_t flags, char *buffer, uint16_t buffe
     }
 
     if ((flags & CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED) != 0U) {
-        CLI_AppendText(buffer, buffer_size, len,
-                       "Radio PHY reconfigure pending. Use 'reboot' to apply RF changes fully.\r\n");
+        /* Safe-apply flow: stop the radio, reprogram the Si4463, restart if it was running.
+         * (If the radio is OFF the new parameters are applied by the next 'radio on'.) */
+        Radio_OffIfNecessary(1);
+        Radio_RestartIfNecessary(1, 1, 0);
+        CLI_AppendText(buffer, buffer_size, len, "Radio PHY reconfigured.\r\n");
     }
 }
 
@@ -150,7 +152,7 @@ static int CLI_RunNullFrameTxTest(uint16_t frame_count, uint16_t *queued, uint16
         *dropped = 0;
     }
 
-    if (!CONF_radio.state_ON_OFF || xRadioTxQueue == NULL) {
+    if (!CONF_radio.state_ON_OFF) {
         return -1;
     }
 
@@ -564,13 +566,23 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
     /* Command: radio */
     else if (strcmp(cmd_str, "radio") == 0) {
         if (strcmp(param1, "on") == 0) {
-            CONF_radio.state_ON_OFF = 1;
-            strcpy((char *)tx_data, "Radio is now ON.\r\n");
+            if (CONF_radio.state_ON_OFF) {
+                strcpy((char *)tx_data, "Radio is already ON.\r\n");
+            } else {
+                /* Same as the original HMI: reconfigure the Si4463, reset link state, start RX/TDMA */
+                Radio_On(1, 1, 0);
+                strcpy((char *)tx_data, CONF_radio.state_ON_OFF ? "Radio is now ON.\r\n"
+                                                                 : "ERROR: radio start failed.\r\n");
+            }
             len = strlen((char *)tx_data);
         }
         else if (strcmp(param1, "off") == 0) {
-            CONF_radio.state_ON_OFF = 0;
-            strcpy((char *)tx_data, "Radio is now OFF.\r\n");
+            if (!CONF_radio.state_ON_OFF) {
+                strcpy((char *)tx_data, "Radio is already OFF.\r\n");
+            } else {
+                Radio_Off(1);
+                strcpy((char *)tx_data, "Radio is now OFF.\r\n");
+            }
             len = strlen((char *)tx_data);
         }
         else if (strcmp(param1, "diag") == 0 || strcmp(param1, "diagnostics") == 0) {
@@ -583,7 +595,10 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                           "  Freq Shift: %d kHz\r\n"
                           "  RF Power: 0x%02X (%.1f dBm)\r\n"
                           "  Network ID: %u\r\n"
-                          "  Temperature: %u°C\r\n",
+                          "  Temperature: %u°C\r\n"
+                          "  RX frames: %lu  dropped: %lu\r\n"
+                          "  TX frames: %lu  purged: %lu  fifo-full: %lu\r\n"
+                          "  IRQs: %lu  CTS timeouts: %lu\r\n",
                           CONF_radio.state_ON_OFF ? "ON" : "OFF",
                           420 + (CONF_frequency_HD / 1000),
                           CONF_frequency_HD % 1000,
@@ -592,7 +607,11 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                           /* Approx conversion: 0=~-32dBm, 127=+20dBm */
                           ((float)CONF_radio_PA_PWR * 0.41f) - 32.0f,
                           CONF_radio_network_ID,
-                          G_temperature_SI4463);
+                          G_temperature_SI4463,
+                          (unsigned long)radio_stats.rx_frames, (unsigned long)radio_stats.rx_dropped,
+                          (unsigned long)radio_stats.tx_frames, (unsigned long)radio_stats.tx_purged,
+                          (unsigned long)radio_stats.tx_fifo_dropped,
+                          (unsigned long)radio_stats.irq_count, (unsigned long)radio_stats.cts_timeouts);
             
             /* Note: For detailed chip status (PLL lock, FIFO status, etc.),
              * would need to call SI4463 driver functions to read registers.
@@ -631,26 +650,17 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             len = strlen((char *)tx_data);
         }
     }
-    /* Command: TX_test (legacy alias) */
+    /* Command: TX_test (legacy alias): continuous RF transmission, radio must be OFF */
     else if (strcmp(cmd_str, "TX_test") == 0) {
         int seconds = atoi(param1);
         if (seconds > 0 && seconds <= 120) {
-            int count = seconds * 10;
-            uint16_t queued = 0;
-            uint16_t dropped = 0;
-
-            if (count > 1000) {
-                count = 1000;
-            }
-
-            if (CLI_RunNullFrameTxTest((uint16_t)count, &queued, &dropped) != 0) {
-                len = snprintf((char *)tx_data, ctx->response_size,
-                               "ERROR: Radio must be ON and TX queue available for TX_test.\r\n");
+            if (CONF_radio.state_ON_OFF) {
+                strcpy((char *)tx_data, "ERROR: radio must be OFF for TX_test (use 'radio off').\r\n");
             } else {
-                len = snprintf((char *)tx_data, ctx->response_size,
-                               "TX_test complete: duration=%ds requested=%d queued=%u dropped=%u\r\n",
-                               seconds, count, (unsigned int)queued, (unsigned int)dropped);
+                Radio_TxTest((uint32_t)seconds * 1000U);
+                snprintf((char *)tx_data, ctx->response_size, "TX test complete: %d s\r\n", seconds);
             }
+            len = strlen((char *)tx_data);
         } else {
             strcpy((char *)tx_data, "Usage: TX_test <seconds>  (seconds: 1-120)\r\n");
             len = strlen((char *)tx_data);

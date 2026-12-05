@@ -104,7 +104,7 @@
   * @brief This is the HAL system configuration section
   */
 #define  VDD_VALUE                    3300U /*!< Value of VDD in mv */
-#define  TICK_INT_PRIORITY            15U    /*!< tick interrupt priority (lowest by default)  */
+#define  TICK_INT_PRIORITY            4U     /*!< tick interrupt priority (lowest by default)  */
 /* #define  USE_RTOS                     1U */  /* Not supported in current HAL, we use FreeRTOS manually */
 #define  PREFETCH_ENABLE              1U
 #define  INSTRUCTION_CACHE_ENABLE     1U

@@ -125,66 +125,73 @@ Priority 0: IDLE Task                [Lowest]
 
 ### Task Descriptions
 
-#### 1. Radio Combined Task (Priority 7) — `task_radio_combined.c`
+#### 1. Radio Core (ISR domain) + Radio RX Task (Priority 7) — `Application/Radio/radio_core.c`, `task_radio_combined.c`
 
-**Purpose**: Combined ISR handling and packet processing for the SI4463 radio transceiver.
+**Purpose**: The Si4463 link layer is a port of the mbed `SI4463.cpp` ISR state machine and
+runs **in interrupt context**, not in a task. A small task drains the received frames.
 
-**Stack Size**: 240 words (960 bytes)
+**Radio core (v1.9.0)**:
+- `EXTI3` (Si4463 nIRQ) and the four `TIM2` compare channels run at NVIC priority 5, so they never
+  preempt each other (same serialisation the mbed Timeout/InterruptIn firmware had). The mbed
+  `Timeout` objects map to TIM2 channels: CC1 `prepa_TX_1`, CC2 `prepa_TX_2`, CC3 `decide_new_TX`,
+  CC4 RX timeout (modulation 24 clients).
+- SPI1 is owned by this ISR domain and driven with direct register access. Tasks only touch it through
+  `Radio_Lock()/Radio_Unlock()` (masks EXTI3 + TIM2 CC interrupts) and only while the radio is idle/off.
+- RX: `rx_it()` (RX_IT) reads FRR, treats SYNC / FIFO-almost-full / packet-received, streams the
+  Si4463 FIFO into the 2 KB RX FIFO (32-bit free-running indices) behind a 5-byte header
+  `[timer(24 bit)][RSSI][len]`; a frame that does not fit is discarded instead of corrupting older data.
+  A task notification wakes the radio task when a frame is complete.
+- TX: `prepa_TX_1 → prepa_TX_2 (+350 µs) → decide_new_TX (+530 µs)` as in the original: the master
+  always sends the TDMA allocation frame first, then queued data while the slot budget allows; clients
+  send a NULL frame or queued data. `tx_new_frame()` pre-fills 30 bytes, issues START_TX and refills the
+  FIFO on almost-empty (`hw_tx_it()`).
+- TX frame FIFO: byte ring (6 KB, SRAM2) of `[timer coarse][len][TDMA][FEC...]` frames accounted in
+  128-byte blocks like the original (queue depth in the TDMA byte = blocks/3); old frames are purged
+  (`CONF_Tx_rframe_timeout`); admission control per priority (IP data vs. signaling).
+- Configuration: `Radio_ConfigureAll()` (SDN reset sequence, per-modulation Si4463 register table and
+  TDMA/preamble constants, sync word from network ID, PA power, frequency/VCO hop commands),
+  `Radio_On/Off/OffIfNecessary/RestartIfNecessary`, `Radio_TxTest`, temperature supervision.
 
-**Responsibilities**:
-- Handle radio interrupts via deferred ISR pattern (xRadioISRQueue)
-- Read packets from RX FIFO when available
-- FEC decode incoming radio frames
-- Reassemble multi-segment IPv4 packets
-- Route complete packets based on protocol byte:
-  - `0x02` (IPv4): Forward to xEthernetTxQueue → W5500
-  - `0x1E` (Signaling): Forward to Signaling_ProcessRxFrame()
-  - `0x1F` (TDMA Allocation): Forward to TDMA_ProcessAllocation() (client mode)
-  - `0x00` (Null): No-op (keep-alive)
-- Transmit packets from xRadioTxQueue
-- FEC encode outgoing frames
-- Manage per-client reassembly buffers with lazy allocation
+**Radio RX task** (`vRadioTask`):
+- Woken by the ISR (1-tick fallback also drives `TDMA_SlaveTimeout()`), port of `radio_RX_FIFO_dequeue()`
+- FEC decode (single corrupted field is repaired from the parity field), BER/RSSI filters
+- TA measurement (master), client-ID filter, reassembly of IPv4 segments, routing by protocol byte:
+  - `0x02` (IPv4): reassemble → xEthernetTxQueue → W5500 (Ethernet task owns the socket)
+  - `0x1E` (Signaling): `Signaling_ProcessRxFrame()`
+  - `0x1F` (TDMA allocation, clients): `TDMA_SlaveAllocExploitation()`
+  - `0x00` (NULL): no-op
+- `TDMA_ByteRxInterp()` after every frame (client: schedules the next burst via TIM2 CC1)
+- `Radio_SegmentAndPush()` (producer side of the TX FIFO, used by the Ethernet task)
 
-**Key Data Structures**:
-```c
-static uint8_t *reassembly_buffers[RADIO_ADDR_TABLE_SIZE]; // Per-client buffers
-static uint16_t size_received[RADIO_ADDR_TABLE_SIZE];      // Reassembly progress
-static uint8_t prev_seg_counter[RADIO_ADDR_TABLE_SIZE];    // Continuity checking
-static uint8_t curr_pkt_counter[RADIO_ADDR_TABLE_SIZE];    // Packet ID tracking
-static uint32_t last_rx_time[RADIO_ADDR_TABLE_SIZE];       // Idle timeout
-```
+**Stack Size**: 320 words
 
-**Critical Timing**: Must respond to radio interrupts within ~100 µs to avoid packet loss.
+**Critical Timing**: the ISR work is bounded by the original's polling loops (nIRQ re-check, guard of 64
+iterations); the task has no hard real-time requirement apart from the 2 ms TDMA slave-timeout window.
 
 ---
 
-#### 2. TDMA Task (Priority 6) — `task_tdma.c`
+#### 2. TDMA Logic + Housekeeping Task (Priority 6) — `task_tdma.c`
 
-**Purpose**: Time Division Multiple Access coordinator for slot synchronization.
+**Purpose**: `task_tdma.c` holds the TDMA algorithm (port of `TDMA.cpp`) that is called from the radio ISR
+domain and the radio RX task; `vTDMATask` is the radio housekeeping task.
 
-**Stack Size**: 160 words (640 bytes)
+**Stack Size**: 320 words
 
-**Responsibilities**:
-- **Master Mode**:
-  - Maintain TDMA frame timing (100 ms frame, 6.84 ms slots)
-  - Build allocation frames with client slot assignments
-  - Broadcast allocation frames at frame start
-  - Send null frames during empty slots
-  - Track timing advance (TA) for each client
-- **Client Mode**:
-  - Parse incoming allocation frames from master
-  - Synchronize local timing to master's frame counter
-  - Calculate transmit slot based on allocation
-  - Measure and report timing advance
+**TDMA algorithm** (timings come from the per-modulation table in `radio_core.c`, e.g. mod 22:
+176 ms frame, 9.48 ms slot, 4.33 ms reduced slot):
+- **Master**: `TDMA_MasterAllocation()` (run from `prepa_TX_1`) allocates up to 15 slots per frame
+  (fast/slow clients, multiframe masks, discovery slot `0x7E`), applies each client's filtered timing advance,
+  and builds the allocation frame (protocol `0x1F`) into `TX_TDMA_intern_data`
+- **Client**: `TDMA_SlaveAllocExploitation()` reads its slot offset/length/multiframe mask;
+  `TDMA_ByteRxInterp()` (on each master sync frame) schedules `prepa_TX_1` via TIM2 CC1;
+  `TDMA_SlaveTimeout()` allows one extra burst if a master top is missed
+- `TDMA_ByteElaboration()` builds the TDMA byte (master: frame number; client: TX queue depth; sync bit; parity)
+- `TDMA_TA_MeasureSingleFrame()` measures the timing advance from the first frame of an uplink burst (IIR 0.9)
 
-**Key Constants**:
-```c
-#define TDMA_FRAME_DURATION_MS  100    // 100 ms TDMA frame
-#define TDMA_SLOT_DURATION_MS   6.84   // 6.84 ms per slot
-#define TDMA_MAX_SLOTS          14     // Max clients per frame
-```
+**Housekeeping task**: boot-time `Radio_ConfigureAll()` + `Radio_On()`, status LED (PA12), and the 30 s
+temperature check/recalibration. It checks in with the watchdog.
 
-**Timing Source**: TIM2 configured as 1 MHz counter (`HAL_GetMicroseconds()`)
+**Timing Source**: TIM2, 32-bit 1 MHz counter (`GetMicrosecondTimer()`); compare channels CC1..CC4 drive the radio timers
 
 ---
 
@@ -383,15 +390,13 @@ Segmentation (252 bytes per segment)
     • Generate segmenter byte: pkt_counter[4] | last_flag[1] | seg_counter[3]
     • Add protocol byte 0x02 (IPv4)
     ↓
-xRadioTxQueue (segments queued)
+Radio_SegmentAndPush() - FEC_Encode() (4,3) per segment, frame header [timer][len][TDMA]
     ↓
-task_radio_combined.c (TX processing)
+Radio_TxFifoWrite() - TX frame FIFO (SRAM2 ring, block accounting, admission control)
     ↓
-FEC_Encode() - (4,3) forward error correction
+TDMA slot: TIM2 CC1/CC2/CC3 → prepa_TX_1/2 → decide_new_TX_or_not() (radio_core.c, ISR)
     ↓
-SI4463_WriteTxFifo() - Load into radio TX FIFO
-    ↓
-SI4463_PrepareTX() - Trigger transmission
+tx_new_frame() / hw_tx_it() - stream into Si4463 TX FIFO, START_TX
     ↓
 Radio RF Output → Over the air
 ```
@@ -412,13 +417,11 @@ Radio RF Output → Over the air
 ```
 Radio RF Input → SI4463 RX FIFO
     ↓
-SI4463 Interrupt (PA3)
+SI4463 Interrupt (PA3, EXTI3)
     ↓
-xRadioISRQueue (deferred ISR)
+rx_it() (radio_core.c, ISR) - stream into RX FIFO, task notification on frame end
     ↓
-task_radio_combined.c (RX processing)
-    ↓
-SI4463_ReadRxFifo() - Extract packet from FIFO
+task_radio_combined.c (RX processing, radio_RX_FIFO_dequeue)
     ↓
 FEC_Decode() - Validate and decode
     • Check CRC, correct errors
@@ -471,7 +474,7 @@ Protocol Switch:
 **Data Rates**: Variable (typically 100-200 kbps)  
 **TX Power**: Configurable up to 100 mW (20 dBm)
 
-**Driver**: `Application/Radio/si4463_driver.c`
+**Driver**: `Application/Radio/radio_core.c`
 
 **Key Functions**:
 ```c
@@ -707,15 +710,12 @@ SRAM_Status SRAM_Init(void);
 **Defined Queues** (`app_common.h`):
 
 ```c
-extern QueueHandle_t xRadioISRQueue;      // Radio ISR → Radio task
-extern QueueHandle_t xRadioTxQueue;       // Ethernet → Radio (segments)
+// (no radio queues since v1.9.0: RX FIFO and TX frame FIFO are SPSC ring buffers in radio_core.c / app_common.c)
 extern QueueHandle_t xEthernetRxQueue;    // W5500 → Ethernet (not used in v1.7)
 extern QueueHandle_t xEthernetTxQueue;    // Radio → Ethernet (reassembled)
 ```
 
 **Queue Depths**:
-- `xRadioISRQueue`: 4 items (deferred ISR notifications)
-- `xRadioTxQueue`: 4 items (radio TX segments, 384 bytes each)
 - `xEthernetTxQueue`: 2 items (Ethernet TX packets, 1600 bytes each)
 
 **Item Structures**:
@@ -767,31 +767,23 @@ if (xSemaphoreTake(xSPI3Mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
 
 ## Driver Architecture
 
-### SI4463 Radio Driver
+### SI4463 Radio Core
 
-**File**: `Application/Radio/si4463_driver.c`
+**Files**: `Application/Radio/radio_core.c/.h`, `Application/Radio/SI4463_config/*.h` (WDS register tables,
+one per modulation 20/11/21/12/22/13/23/14/24 — the 2 m tables are present but not wired into the build)
 
-**Initialization Sequence**:
-1. Assert SHDN (shutdown) pin, wait 10 ms
-2. Deassert SHDN, wait for POR (power-on reset)
-3. Apply RF configuration patch (register writes)
-4. Set frequency, modulation, TX power
-5. Enable interrupts for packet events
-6. Enter RX mode (ready to receive)
+**Initialization Sequence** (`Radio_ConfigureAll()`, run by the TDMA housekeeping task after the scheduler starts):
+1. SDN 0 → 1 → 0 with 10 / 500 / 200 ms waits
+2. Send the per-modulation register table, then the specific properties: GLOBAL_CONFIG (guaranteed
+   sequencer, FIFO 129), max field-2 size 345, TX/RX FIFO thresholds 90, **sync word from the radio network ID**, PA power
+3. Compute and program TX/RX frequency + VCO hop commands (`Radio_ComputeFreqParams()`), FDD trigger pin mode
+4. `Radio_On()` → TX_to_RX transition (clients) or the first `prepa_TX_1` (TDMA master)
 
-**State Machine**:
-```
-IDLE → (PrepareTX) → TX → (packet sent) → RX
-     ← (PrepareRX) ← TX_COMPLETE ← TX
-```
+**State** (`si_state`): 0 = inhibited, 1 = RX (EXTI3 handled by `rx_it`), 2 = TX (handled by `hw_tx_it`).
 
 **Interrupt Handling**:
-- **Hardware IRQ** (PA3) → Set flag
-- **Radio Task** polls flag → Read interrupt status register
-- **Packet RX**: Read FIFO, push to xRadioISRQueue
-- **Packet TX**: Transition back to RX mode
-
----
+- `Radio_HwInterrupt()` (EXTI3) dispatches on `si_state`; loops until nIRQ is high again (bounded)
+- `Radio_TimerIRQ()` (TIM2 CC1..CC4) runs the TDMA timers; CC arming is race-free (forced event if the deadline already passed)
 
 ### W5500 Ethernet Driver
 
@@ -973,7 +965,7 @@ LDFLAGS += -Wl,--gc-sections -Wl,-Map=build/NPR70_FreeRTOS.map
 
 ### Radio Configuration
 
-**File**: `Application/Radio/si4463_config.h`
+**File**: `Application/Radio/SI4463_config/SI4463_config_XX.h`
 
 **Default Settings**:
 ```c

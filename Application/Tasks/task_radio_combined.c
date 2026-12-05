@@ -1,13 +1,18 @@
 /**
   ******************************************************************************
   * @file    task_radio_combined.c
-  * @brief   Combined Radio ISR + Processing task
+  * @brief   Radio RX processing task (port of radio_RX_FIFO_dequeue, L1L2_radio.cpp)
+  ******************************************************************************
+  * The radio ISR (radio_core.c) fills the RX FIFO; this task wakes up through a
+  * task notification (or every tick as a fallback), FEC-decodes complete frames
+  * and dispatches them. It also hosts the periodic TDMA_SlaveTimeout() poll that
+  * the original ran from its main loop.
   ******************************************************************************
   */
 
 #include "task_radio_combined.h"
 #include "app_common.h"
-#include "si4463_driver.h"
+#include "radio_core.h"
 #include "w5500_driver.h"
 #include "fec_codec.h"
 #include "task_tdma.h"
@@ -18,56 +23,42 @@
 #include <stdio.h>
 #include <string.h>
 
-/* SI4463 interrupt interpretation masks */
-#define SYNC_DETECTED_MASK      0x01
-
 /* Protocol constants */
-#define PROTOCOL_RAW_ETHERNET   0x01
 #define PROTOCOL_IPV4_ACCESS    0x02
 #define PROTOCOL_SIGNALING      0x1E
 #define PROTOCOL_TDMA_ALLOC     0x1F
 #define PROTOCOL_NULL           0x00
 
-static SI4463_Context_t *hsi4463 = NULL;
-static W5500_Context_t *hw5500 = NULL;
-
-/* Per-client packet reassembly buffers - allocated dynamically */
+/* Per-client packet reassembly buffers - allocated lazily from the heap */
 uint8_t *ethernet_buffer[RADIO_ADDR_TABLE_SIZE];
 uint32_t buffer_last_used_ms[RADIO_ADDR_TABLE_SIZE];
 
 /* Reassembly state per client */
 static uint16_t size_received[RADIO_ADDR_TABLE_SIZE];
-static uint8_t prev_seg_counter[RADIO_ADDR_TABLE_SIZE];
-static uint8_t curr_pkt_counter[RADIO_ADDR_TABLE_SIZE];
+static uint8_t  prev_seg_counter[RADIO_ADDR_TABLE_SIZE];
+static uint8_t  curr_pkt_counter[RADIO_ADDR_TABLE_SIZE];
 
-/* Temporary decode buffer */
+/* Decoded frame (radio task only) */
 static uint8_t data_RX[360];
 
-/* Statistics */
-static uint32_t rx_packet_count = 0;
-static uint32_t fec_error_count = 0;
-static uint32_t last_rx_timestamp = 0;
+static uint32_t fec_error_count;
+static SemaphoreHandle_t push_mutex;          /* serialises Radio_SegmentAndPush() producers */
+static TaskHandle_t radio_task_handle;
 
-/* Forwarded prototypes */
-static void ProcessRxInterrupt(uint32_t timestamp);
-static void ProcessTxInterrupt(uint32_t timestamp);
-static void RadioProcessingLoop(void);
-static void ProcessRadioTxQueue(void);
 static void ProcessIPv4Packet(uint8_t client_ID, uint8_t *data, uint16_t size);
-static int32_t MeasureTDMA_TA(uint32_t frame_timer, uint8_t tdma_byte, uint8_t client_byte, int frame_size);
+static int  radio_RX_FIFO_dequeue(void);
+static int  FDDup_RX_FIFO_dequeue(void);
 
-/* Provide GetOrAllocBuffer / FreeIdleBuffers */
-uint8_t *GetOrAllocBuffer(uint8_t LID)
+/* ---- Lazy reassembly buffers ---------------------------------------------- */
+static uint8_t *GetOrAllocBuffer(uint8_t LID)
 {
     if (LID >= RADIO_ADDR_TABLE_SIZE) return NULL;
     if (ethernet_buffer[LID] != NULL) return ethernet_buffer[LID];
-    
-    /* Get buffer size based on SRAM configuration */
+
     uint16_t buf_size = GetActiveEthernetPacketDataSize();
-    
     /* Keep a safety margin so task stacks and transient frame buffers are not starved. */
-    if (xPortGetFreeHeapSize() <= (buf_size + 200U)) return NULL;
-    
+    if (xPortGetFreeHeapSize() <= (size_t)(buf_size + 200U)) return NULL;
+
     uint8_t *buf = pvPortMalloc(buf_size);
     if (buf == NULL) return NULL;
     memset(buf, 0, buf_size);
@@ -76,29 +67,24 @@ uint8_t *GetOrAllocBuffer(uint8_t LID)
     return buf;
 }
 
-void FreeIdleBuffers(void)
+static void FreeIdleBuffers(void)
 {
     uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
     for (int i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
-        if (ethernet_buffer[i] != NULL) {
-            /* Reclaim inactive per-client reassembly buffers to control long-run heap pressure. */
-            if (now > buffer_last_used_ms[i] && (now - buffer_last_used_ms[i]) > 60000) {
-                vPortFree(ethernet_buffer[i]);
-                ethernet_buffer[i] = NULL;
-                buffer_last_used_ms[i] = 0;
-            }
+        if (ethernet_buffer[i] != NULL &&
+            now > buffer_last_used_ms[i] && (now - buffer_last_used_ms[i]) > 60000) {
+            vPortFree(ethernet_buffer[i]);
+            ethernet_buffer[i] = NULL;
+            buffer_last_used_ms[i] = 0;
+            size_received[i] = 0;
         }
     }
 }
 
-/* Initialization called from main before scheduler */
-void RadioTask_Init(SI4463_Context_t *si4463_ctx, W5500_Context_t *w5500_ctx)
+void RadioTask_Init(W5500_Context_t *w5500_ctx)
 {
-    printf("RadioTask_Init: entry\r\n");
-    hsi4463 = si4463_ctx;
-    hw5500 = w5500_ctx;
-
-    /* Initialize reassembly state */
+    (void)w5500_ctx;
+    push_mutex = xSemaphoreCreateMutex();
     for (int i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
         ethernet_buffer[i] = NULL;
         size_received[i] = 0;
@@ -106,442 +92,287 @@ void RadioTask_Init(SI4463_Context_t *si4463_ctx, W5500_Context_t *w5500_ctx)
         curr_pkt_counter[i] = 0;
         buffer_last_used_ms[i] = 0;
     }
-
-    printf("RadioTask_Init: done (lazy allocation enabled)\r\n");
 }
 
-/* Combined FreeRTOS task: wait for ISR events and also process RX FIFO when present. */
+/* ---- Task ------------------------------------------------------------------ */
 void vRadioTask(void *argument)
 {
-    RadioISREvent_t event;
+    uint32_t idle_loops = 0;
+    (void)argument;
 
     printf("RadioTask started\r\n");
+    radio_task_handle = xTaskGetCurrentTaskHandle();
+    Radio_SetRxNotifyTask(radio_task_handle);
 
     for (;;) {
-        /* Block waiting for ISR-driven events but with timeout to also run processing loop */
-        if (xQueueReceive(xRadioISRQueue, &event, pdMS_TO_TICKS(5)) == pdTRUE) {
-            if (event.event_type == 0) {
-                ProcessRxInterrupt(event.timestamp);
-            } else {
-                ProcessTxInterrupt(event.timestamp);
-            }
+        /* Woken by the ISR when a frame is complete; 1 tick fallback keeps the
+         * TDMA slave timeout window (2 ms wide) serviced like the original main loop. */
+        (void)ulTaskNotifyTake(pdTRUE, 1);
+
+        for (int n = 0; n < 8; n++) {                       /* bounded burst per wake-up */
+            int got = (is_TDMA_master && CONF_radio.master_FDD == 2)
+                          ? FDDup_RX_FIFO_dequeue()
+                          : radio_RX_FIFO_dequeue();
+            if (!got) break;
         }
 
-        /* Service queued TX frames from Ethernet segmentation path. */
-        ProcessRadioTxQueue();
-
-        /* After handling any pending events, run a short processing pass to handle RX FIFO */
-        RadioProcessingLoop();
-    }
-}
-
-/* Minimal stubbed implementations copied/adapted from previous files to keep build happy.
- * These are simplified: original complex behavior should remain, but merging reduces per-task overhead.
- */
-
-static void ProcessRxInterrupt(uint32_t timestamp)
-{
-    uint8_t FRR[5];
-    uint8_t RSSI = 0;
-    uint8_t rx_size_byte = 0;
-    static uint8_t rx_payload[SI4463_CONF_MAX_FIELD2_SIZE];  /* radio task only; keeps stack small */
-    uint16_t payload_size;
-    uint16_t fifo_size;
-    uint16_t wr;
-    uint16_t i;
-    uint32_t rx_timer;
-    HAL_StatusTypeDef status;
-
-    /* Small delay for RSSI propagation (as original code) */
-    vTaskDelay(pdMS_TO_TICKS(1));
-
-    if (hsi4463 == NULL) {
-        return;
-    }
-
-    if (SI4463_ReadFRR(hsi4463, FRR) == HAL_OK) {
-        RSSI = FRR[2];
-    }
-
-    /* First byte in SI4463 RX FIFO is the packet length field. */
-    status = SI4463_ReadRxFifo(hsi4463, &rx_size_byte, 1);
-    if (status != HAL_OK) {
-        SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
-        return;
-    }
-
-    payload_size = (uint16_t)rx_size_byte + SI4463_OFFSET_SIZE;
-    if (payload_size > SI4463_CONF_MAX_FIELD2_SIZE) {
-        payload_size = SI4463_CONF_MAX_FIELD2_SIZE;
-    }
-
-    /* Read packet payload in SI4463 FIFO-safe chunks. */
-    {
-        uint16_t offset = 0;
-        while (offset < payload_size) {
-            uint8_t chunk = (payload_size - offset > 129) ? 129 : (uint8_t)(payload_size - offset);
-            status = SI4463_ReadRxFifo(hsi4463, rx_payload + offset, chunk);
-            if (status != HAL_OK) {
-                SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
-                return;
-            }
-            offset += chunk;
+        if (!is_TDMA_master) {
+            TDMA_SlaveTimeout();
+        }
+        if (++idle_loops >= 2000U) {                         /* ~2 s */
+            idle_loops = 0;
+            FreeIdleBuffers();
         }
     }
-
-    fifo_size = GetActiveRxFifoSize();
-    if (fifo_size == 0 || (uint16_t)(payload_size + 5U) >= fifo_size) {
-        SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
-        return;
-    }
-
-    /* Normalize RX time so TDMA TA estimation uses a consistent preamble reference point. */
-    rx_timer = timestamp - CONF_radio.long_preamble_duration_for_TA;
-    if (is_TDMA_master && (CONF_radio.master_FDD == 2) && (rx_timer > TDMA_slave_last_master_top)) {
-        /* In FDD-up mode, convert absolute timer to master-relative timeline. */
-        rx_timer -= TDMA_slave_last_master_top;
-    }
-
-    taskENTER_CRITICAL();
-
-    wr = RX_FIFO_WR_point;
-    RX_FIFO_WriteByte(wr % fifo_size, (uint8_t)(rx_timer & 0xFF));
-    wr++;
-    RX_FIFO_WriteByte(wr % fifo_size, (uint8_t)((rx_timer >> 8) & 0xFF));
-    wr++;
-    RX_FIFO_WriteByte(wr % fifo_size, (uint8_t)((rx_timer >> 16) & 0xFF));
-    wr++;
-    RX_FIFO_WriteByte(wr % fifo_size, RSSI);
-    wr++;
-    RX_FIFO_WriteByte(wr % fifo_size, rx_size_byte);
-    wr++;
-
-    for (i = 0; i < payload_size; i++) {
-        RX_FIFO_WriteByte(wr % fifo_size, rx_payload[i]);
-        wr++;
-    }
-
-    RX_FIFO_WR_point = wr;
-    RX_FIFO_last_received = wr;
-
-    taskEXIT_CRITICAL();
-
-    SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
 }
 
-static void ProcessTxInterrupt(uint32_t timestamp)
+/* ---- Helpers --------------------------------------------------------------- */
+static void radio_save_RSSI_BER(uint8_t client_byte, uint8_t is_downlink, uint8_t RSSI_loc, uint32_t micro_BER)
 {
-    /* TX handling: clear interrupts via driver */
-    if (hsi4463 != NULL) {
-        SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
+    uint8_t client_ID = client_byte & 0x7F;
+
+    if (is_TDMA_master && is_downlink == 0 && parity_bit_check[client_byte] && client_ID < RADIO_ADDR_TABLE_SIZE) {
+        G_radio_addr_table_RSSI[client_ID] = (uint16_t)(26U * RSSI_loc + 0.9f * G_radio_addr_table_RSSI[client_ID]);
+        G_radio_addr_table_BER[client_ID]  = (uint16_t)(1250U * micro_BER + 0.9f * G_radio_addr_table_BER[client_ID]);
+    }
+    if (!is_TDMA_master && is_downlink) {
+        G_downlink_RSSI = (uint16_t)(26U * RSSI_loc + 0.9f * G_downlink_RSSI);
+        G_downlink_BER  = (uint16_t)(1250U * micro_BER + 0.9f * G_downlink_BER);
     }
 }
 
-static void ProcessRadioTxQueue(void)
+static inline uint8_t rxb(uint32_t idx)
 {
-    static RadioRxPacket_t tx_pkt PLACE_IN_SRAM2;  /* radio task only; keeps stack small */
-    HAL_StatusTypeDef status;
-
-    if (hsi4463 == NULL || !CONF_radio.state_ON_OFF) {
-        return;
-    }
-
-    if (xQueueReceive(xRadioTxQueue, &tx_pkt, 0) != pdTRUE) {
-        return;
-    }
-
-    if (tx_pkt.length == 0 || tx_pkt.length > GetActiveRadioPacketDataSize()) {
-        return;
-    }
-
-    /* We consume exactly one queued payload per pass to preserve producer fairness. */
-    status = SI4463_PrepareTX(hsi4463, 0);
-    if (status != HAL_OK) {
-        return;
-    }
-
-    {
-        uint16_t offset = 0;
-        while (offset < tx_pkt.length) {
-            uint8_t chunk = (tx_pkt.length - offset > 129) ? 129 : (uint8_t)(tx_pkt.length - offset);
-            status = SI4463_WriteTxFifo(hsi4463, tx_pkt.data + offset, chunk);
-            if (status != HAL_OK) {
-                return;
-            }
-            offset += chunk;
-        }
-    }
-
-    /* Hand off to radio HW; completion/interrupt handling continues in the ISR path. */
-    (void)SI4463_StartTx(hsi4463, 0, tx_pkt.length);
+    return RX_FIFO_data[idx & RX_FIFO_MASK];
 }
 
-/* Simplified processing loop that calls into the same FIFO processing logic used previously.
- * Here we only check if RX data is available and if so run a short handler.
- */
-static void RadioProcessingLoop(void)
+/* ---- FDD up master: forward raw frames over UDP (hook, not implemented yet) ---- */
+__attribute__((weak)) void Eth_FddUpSendRaw(const uint8_t *raw, uint16_t size)
 {
-    uint8_t tdma_byte, client_byte;
-    uint8_t client_addr, protocol;
-    uint8_t is_downlink;
-    uint8_t LID;  /* Local ID for buffer indexing */
-    uint32_t frame_timer;
-    uint16_t rframe_length;
-    uint16_t size_w_FEC, size_wo_FEC;
-    uint32_t micro_BER;
-    int32_t TA_local;
-    uint8_t client_ID_filter;
-    
-    /* Packet segmentation variables */
-    uint8_t segmenter_byte;
-    uint8_t seg_counter, pkt_counter, is_last_seg;
-    uint16_t segment_size;
-    uint16_t fifo_size;
-    
-    /* Check if there's data in RX FIFO */
-    if (RX_FIFO_last_received <= RX_FIFO_RD_point) {
-        /* No data - sleep briefly and free idle buffers occasionally */
-        vTaskDelay(pdMS_TO_TICKS(1));
-        FreeIdleBuffers();
-        return;
-    }
-    
-    fifo_size = GetActiveRxFifoSize();
-    if (fifo_size == 0) {
-        return;
-    }
+    (void)raw; (void)size;
+}
 
-    /* Read packet header from FIFO (5 bytes: 3-byte timer, 1-byte RSSI, 1-byte length) */
-    taskENTER_CRITICAL();
-    
-    frame_timer = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
-    RX_FIFO_RD_point++;
-    frame_timer |= (RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size) << 8);
-    RX_FIFO_RD_point++;
-    frame_timer |= (RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size) << 16);
-    RX_FIFO_RD_point++;
-    
-    /* Skip RSSI byte */
-    RX_FIFO_RD_point++;
-    
-    rframe_length = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
-    RX_FIFO_RD_point++;
+static int FDDup_RX_FIFO_dequeue(void)
+{
+    uint32_t rd = RX_FIFO_RD_point;
+    uint16_t len;
 
-    if (rframe_length == 0) {
-        taskEXIT_CRITICAL();
-        return;
+    if ((int32_t)(RX_FIFO_last_received - rd) <= 0) return 0;
+    for (int i = 0; i < 5; i++) data_RX[i] = rxb(rd + i);
+    len = (uint16_t)data_RX[4] + RADIO_OFFSET_SIZE;
+    if (len > RADIO_MAX_FIELD2_SIZE) len = RADIO_MAX_FIELD2_SIZE;
+    for (uint16_t i = 0; i < len; i++) data_RX[5 + i] = rxb(rd + 5 + i);
+    RX_FIFO_RD_point = rd + 5U + len;
+    Eth_FddUpSendRaw(data_RX, (uint16_t)(len + 5U));
+    last_rframe_seen = GetMicrosecondTimer();
+    return 1;
+}
+
+/* ---- Main RX dequeue (port of radio_RX_FIFO_dequeue) ------------------------ */
+static int radio_RX_FIFO_dequeue(void)
+{
+    uint32_t rd, frame_timer, loc_micro_BER = 0;
+    uint8_t  RSSI, TDMA_byte, is_downlink, client_ID_byte, protocol_byte;
+    int      rframe_lgth, size_w_FEC, size_wo_FEC;
+    int32_t  TA_local = 100000;
+    uint32_t timer_snapshot;
+    uint8_t  protocol = 0;
+
+    if ((int32_t)(RX_FIFO_last_received - RX_FIFO_RD_point) <= 0) {
+        return 0;
     }
-    
-    /* Read TDMA byte and peek at client byte */
-    tdma_byte = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
-    RX_FIFO_RD_point++;
-    
-    /* Peek at client byte (inside FEC-encoded data) */
-    client_byte = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
-    
-    /* Calculate FEC-encoded data size (subtract TDMA byte) */
-    size_w_FEC = rframe_length - 1;
-    
-    taskEXIT_CRITICAL();
-    
-    /* Extract flags */
-    is_downlink = tdma_byte & 0x40;
-    
-    /* TDMA timing measurement (master mode only) */
-    TA_local = 0;
+    timer_snapshot = GetMicrosecondTimer();
+
+    rd = RX_FIFO_RD_point;
+    frame_timer = (uint32_t)rxb(rd) | ((uint32_t)rxb(rd + 1) << 8) | ((uint32_t)rxb(rd + 2) << 16);
+    RSSI = rxb(rd + 3);
+    rframe_lgth = (int)rxb(rd + 4) + RADIO_OFFSET_SIZE;
+    if (rframe_lgth > RADIO_MAX_FIELD2_SIZE) rframe_lgth = RADIO_MAX_FIELD2_SIZE;
+    TDMA_byte = rxb(rd + 5);
+    is_downlink = TDMA_byte & 0x40;
+    client_ID_byte = rxb(rd + 6);
+    protocol_byte = rxb(rd + 7);
+    RX_FIFO_RD_point = rd + 6U;                 /* FEC data starts here (after TDMA byte) */
+
+    size_w_FEC = rframe_lgth - 1;
+
     if (is_TDMA_master) {
-        TA_local = MeasureTDMA_TA(frame_timer, tdma_byte, client_byte, size_w_FEC);
+        TA_local = TDMA_TA_MeasureSingleFrame(frame_timer, TDMA_byte, client_ID_byte, size_w_FEC);
+        if ((uint32_t)(timer_snapshot - last_rframe_seen) > (CONF_radio_timeout + 1000000U)) {
+            last_rframe_seen = timer_snapshot;
+            vTaskDelay(pdMS_TO_TICKS(20));          /* let the client switch to RX */
+            Radio_SchedulePrepaTx1(0);              /* restart the TDMA cycle from the ISR domain */
+        }
     }
-    last_rx_timestamp = GetMicrosecondTimer();
-    
-    /* FEC decode - reads from RX_FIFO_data at RX_FIFO_RD_point, outputs to data_RX */
-    size_wo_FEC = FEC_Decode(data_RX, size_w_FEC, &micro_BER);
-    
-    /* Process valid decoded packets */
+    last_rframe_seen = timer_snapshot;
+
+    size_wo_FEC = FEC_Decode(data_RX, size_w_FEC, &loc_micro_BER);   /* advances RX_FIFO_RD_point */
+    radio_save_RSSI_BER(client_ID_byte, is_downlink, RSSI, loc_micro_BER);
+
     if (size_wo_FEC > 0) {
-        client_addr = data_RX[0] & 0x7F;  /* 7-bit client address */
+        uint8_t client_addr = data_RX[0] & 0x7F;      /* inside FEC, parity bit not needed */
+        uint8_t LID = is_TDMA_master ? client_addr : 0;
+        int     client_ID_filter = 0;
         protocol = data_RX[1];
-        
-        /* Determine local ID for buffer indexing */
+
         if (is_TDMA_master) {
-            LID = client_addr;  /* Each client has own buffer */
-        } else {
-            LID = 0;  /* Single buffer for client mode */
-        }
-        
-        /* Client ID filter */
-        client_ID_filter = 0;
-        if (is_TDMA_master) {
-            /* Master: accept uplink from registered clients */
-            if (!is_downlink && client_addr < RADIO_ADDR_TABLE_SIZE) {
-                if (CONF_radio_addr_table_status[client_addr]) {
-                    client_ID_filter = 1;
-                }
-            }
-            /* Also accept discovery frames (0x7E) */
-            if (!is_downlink && client_addr == 0x7E) {
+            if (is_downlink == 0 && client_addr < RADIO_ADDR_TABLE_SIZE && CONF_radio_addr_table_status[client_addr]) {
                 client_ID_filter = 1;
             }
-        } else {
-            /* Client: accept downlink to us or broadcast */
-            if ((client_addr == my_radio_client_ID || client_addr == 0x7F) && is_downlink) {
+            if (is_downlink == 0 && client_addr == 0x7E) {
                 client_ID_filter = 1;
             }
+        } else if ((client_addr == my_radio_client_ID || client_addr == 0x7F) && is_downlink) {
+            client_ID_filter = 1;
         }
-        
-        /* Process packet based on protocol and filter */
-        if (client_ID_filter && LID < RADIO_ADDR_TABLE_SIZE) {
-            
-            switch (protocol) {
-                
-                case PROTOCOL_IPV4_ACCESS:  /* 0x02 - IPv4 packet */
-                    segment_size = size_wo_FEC - 3;
-                    segmenter_byte = data_RX[2];
-                    pkt_counter = (segmenter_byte & 0xF0) >> 4;
-                    is_last_seg = segmenter_byte & 0x08;
-                    seg_counter = segmenter_byte & 0x07;
-                    
-                    if (seg_counter == 0) {
-                        /* First segment - allocate buffer lazily if needed */
-                        uint8_t *buf = GetOrAllocBuffer(LID);
-                        if (buf == NULL) {
-                            /* Couldn't allocate - drop packet */
-                            size_received[LID] = 0;
-                        } else {
-                            curr_pkt_counter[LID] = pkt_counter;
-                            memcpy(buf + 14, data_RX + 3, segment_size);
-                            size_received[LID] = segment_size;
-                            buffer_last_used_ms[LID] = xTaskGetTickCount() * portTICK_PERIOD_MS;
-                        }
-                          } else if ((seg_counter == (prev_seg_counter[LID] + 1)) && 
-                               (pkt_counter == curr_pkt_counter[LID])) {
-                        /* Continuation segment */
-                        uint8_t *buf = ethernet_buffer[LID];
-                        if (buf != NULL) {
-                            memcpy(buf + size_received[LID] + 14, 
-                                   data_RX + 3, segment_size);
-                            size_received[LID] += segment_size;
-                            buffer_last_used_ms[LID] = xTaskGetTickCount() * portTICK_PERIOD_MS;
-                        } else {
-                            /* Missing buffer - continuity broken */
-                            size_received[LID] = 0;
-                        }
-                    } else {
-                        /* Segment continuity broke; drop partial packet and wait for next packet start. */
+
+        if (client_ID_filter) {
+            if (protocol == PROTOCOL_IPV4_ACCESS && LID < RADIO_ADDR_TABLE_SIZE) {
+                int     segment_size = size_wo_FEC - 3;
+                uint8_t segmenter_byte = data_RX[2];
+                uint8_t pkt_counter = (segmenter_byte & 0xF0) >> 4;
+                uint8_t is_last_seg = segmenter_byte & 0x08;
+                uint8_t seg_counter = segmenter_byte & 0x07;
+                uint16_t cap = GetActiveEthernetPacketDataSize() - 14U;
+
+                if (seg_counter == 0) {                                 /* beginning of a new packet */
+                    uint8_t *buf = GetOrAllocBuffer(LID);
+                    if (buf == NULL || segment_size > (int)cap) {
                         size_received[LID] = 0;
+                    } else {
+                        curr_pkt_counter[LID] = pkt_counter;
+                        memcpy(buf + 14, data_RX + 3, segment_size);
+                        size_received[LID] = (uint16_t)segment_size;
                     }
+                } else if (seg_counter == (uint8_t)(prev_seg_counter[LID] + 1) &&
+                           pkt_counter == curr_pkt_counter[LID] &&
+                           ethernet_buffer[LID] != NULL && size_received[LID] > 0 &&
+                           (size_received[LID] + segment_size) <= (int)cap) {   /* following segment */
+                    memcpy(ethernet_buffer[LID] + 14 + size_received[LID], data_RX + 3, segment_size);
+                    size_received[LID] = (uint16_t)(size_received[LID] + segment_size);
+                } else {                                                 /* continuity error */
+                    size_received[LID] = 0;
+                }
+                prev_seg_counter[LID] = seg_counter;
+                if (ethernet_buffer[LID] != NULL) {
+                    buffer_last_used_ms[LID] = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                }
 
-                    prev_seg_counter[LID] = seg_counter;
-
-                    if (is_last_seg && size_received[LID] > 0) {
-                        /* Complete packet - process it */
-                        ProcessIPv4Packet(LID, ethernet_buffer[LID], size_received[LID] + 14);
-                        rx_packet_count++;
-                        buffer_last_used_ms[LID] = xTaskGetTickCount() * portTICK_PERIOD_MS;
-                    }
-                    break;
-                    
-                case PROTOCOL_SIGNALING:  /* 0x1E */
-                    Signaling_ProcessRxFrame(data_RX, size_wo_FEC, TA_local);
-                    break;
-                    
-                case PROTOCOL_TDMA_ALLOC:  /* 0x1F - TDMA allocation (client only) */
-                    if (!is_TDMA_master) {
-                        TDMA_ProcessAllocation(data_RX, size_wo_FEC);
-                    }
-                    break;
-                    
-                case PROTOCOL_NULL:  /* 0x00 - Null frame */
-                    /* Nothing to do */
-                    break;
-                    
-                default:
-                    /* Unknown protocol */
-                    break;
+                if (is_last_seg && size_received[LID] > 0) {
+                    ProcessIPv4Packet(LID, ethernet_buffer[LID], (uint16_t)(size_received[LID] + 14U));
+                    RX_radio_IPv4_counter++;
+                    size_received[LID] = 0;
+                }
+            } else if (protocol == PROTOCOL_SIGNALING) {
+                Signaling_ProcessRxFrame(data_RX, size_wo_FEC, TA_local);
+            } else if (protocol == PROTOCOL_TDMA_ALLOC && !is_TDMA_master) {
+                TDMA_SlaveAllocExploitation(data_RX, size_wo_FEC);
+            } else if (protocol == PROTOCOL_NULL) {
+                /* nothing */
             }
         }
     } else {
-        /* FEC decode failed */
         fec_error_count++;
     }
-}
-
-/* Preserve original EXTI callback signature so ISR posts to xRadioISRQueue. This was previously in task_radio_isr.c
- * but we declare it here to ensure a single implementation exists after merging. If another module also
- * defines HAL_GPIO_EXTI_Callback, linker will error — ensure this file is used and the old file is removed from build.
- */
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
-{
-    if (GPIO_Pin == GPIO_PIN_3) {  /* PA3 - SI4463 INT */
-        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-        RadioISREvent_t event;
-
-        if (xRadioISRQueue == NULL) {
-            return;  /* IRQ before queue creation */
-        }
-
-        event.timestamp = GetMicrosecondTimer();
-        event.event_type = 0; /* Current merged path treats SI4463 IRQ as RX-triggered work item. */
-
-        xQueueSendFromISR(xRadioISRQueue, &event, &xHigherPriorityTaskWoken);
-        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-    }
+    TDMA_ByteRxInterp(TDMA_byte, client_ID_byte, protocol_byte, frame_timer);
+    return 1;
 }
 
 /**
- * @brief Process IPv4 packet from radio - forward to Ethernet
- * @param client_ID Client ID (for buffer management)
- * @param data Ethernet frame data (includes 14-byte header space)
- * @param size Total size including header
+ * @brief Forward a reassembled Ethernet frame (14-byte header space + IPv4) to the Ethernet task.
+ * @note  The Ethernet task is the single owner of W5500 socket 0.
  */
 static void ProcessIPv4Packet(uint8_t client_ID, uint8_t *data, uint16_t size)
 {
     static EthernetPacket_t eth_packet;
-    
-    /* Validate size against active buffer configuration */
-    uint16_t max_size = GetActiveEthernetPacketDataSize();
-    if (size <= max_size) {
-        eth_packet.socket = 0;  /* RAW socket */
+    (void)client_ID;
+
+    if (size <= GetActiveEthernetPacketDataSize()) {
+        eth_packet.socket = 0;
         eth_packet.length = size;
         memcpy(eth_packet.data, data, size);
-        
-        /* Forward decoded L2/L3 payload to Ethernet task; queue backpressure drops are intentional. */
-        if (xQueueSend(xEthernetTxQueue, &eth_packet, pdMS_TO_TICKS(10)) != pdTRUE) {
-            /* Queue full - packet dropped */
-        }
-    } else {
-        /* Packet too large for current buffer configuration */
-        printf("ProcessIPv4Packet: packet size %u exceeds max %u (dropped)\r\n", size, max_size);
+        (void)xQueueSend(xEthernetTxQueue, &eth_packet, pdMS_TO_TICKS(10));   /* drop on backpressure */
     }
 }
 
-/**
- * @brief Measure TDMA timing advance (master mode only)
- * @param frame_timer Timestamp from packet header
- * @param tdma_byte TDMA control byte
- * @param client_byte Client ID byte
- * @param frame_size Frame size in bytes
- * @return Timing advance in microseconds
- */
-static int32_t MeasureTDMA_TA(uint32_t frame_timer, uint8_t tdma_byte, uint8_t client_byte, int frame_size)
+/* ---- TX side: segment_and_push() ------------------------------------------- */
+int Radio_SegmentAndPush(const uint8_t *data_unsegmented, int total_size,
+                         uint8_t client_addr, uint8_t protocol)
 {
-    /* Extract client ID */
-    uint8_t client_addr = client_byte & 0x7F;
-    
-    if (client_addr >= RADIO_ADDR_TABLE_SIZE) {
-        return 0;
+    static uint8_t packet_counter;
+    static uint8_t data_wo_FEC[260 + 3];
+    static uint8_t rframe_TX[352];
+    int size_remaining, size_sent = 0, ok = 0;
+    uint8_t segment_counter = 0;
+
+    if (push_mutex == NULL) return 0;
+    if (total_size <= 0 || total_size >= 1510) return 0;
+    if (xSemaphoreTake(push_mutex, pdMS_TO_TICKS(20)) != pdTRUE) return 0;
+
+    size_remaining = (total_size < 63) ? 63 : total_size;
+
+    if (Radio_TxFifoFull(1) == 0) {
+        TX_radio_IPv4_counter++;
+        ok = 1;
+        while (size_remaining > 0) {
+            int segment_size, size_to_send, size_wo_FEC, size_w_FEC, rframe_length;
+            uint8_t is_last_segment, segmenter_byte;
+            uint32_t ts = GetMicrosecondTimer();
+
+            if (size_remaining <= 252) { segment_size = size_remaining; is_last_segment = 0x08; }
+            else                       { segment_size = 252;            is_last_segment = 0x00; }
+            size_to_send = (segment_size < 63) ? 63 : segment_size;
+
+            size_wo_FEC = size_to_send + 3;
+            size_w_FEC = FEC_SizeWithEncoding(size_wo_FEC);
+            rframe_length = size_w_FEC + 1 - RADIO_OFFSET_SIZE;
+            if (rframe_length < 0) rframe_length = 0;
+
+            rframe_TX[0] = (ts >> 16) & 0xFF;
+            rframe_TX[1] = (uint8_t)rframe_length;
+            rframe_TX[2] = 0x01;                                     /* TDMA byte (set at TX time) */
+
+            segmenter_byte = (uint8_t)((packet_counter & 0x0F) * 0x10 + is_last_segment + (segment_counter & 0x07));
+            data_wo_FEC[0] = client_addr + parity_bit_elab[client_addr & 0x7F];
+            data_wo_FEC[1] = protocol;
+            data_wo_FEC[2] = segmenter_byte;
+            {   /* copy payload, zero-pad the short tail so padding is deterministic */
+                int avail = total_size - size_sent;
+                int n = (avail < 0) ? 0 : ((avail < size_to_send) ? avail : size_to_send);
+                if (n > 0) memcpy(data_wo_FEC + 3, data_unsegmented + size_sent, n);
+                if (n < size_to_send) memset(data_wo_FEC + 3 + n, 0, size_to_send - n);
+            }
+            size_sent += size_to_send;
+            size_w_FEC = FEC_Encode(data_wo_FEC, rframe_TX + 3, size_wo_FEC);
+            if (!Radio_TxFifoWrite(rframe_TX, (uint16_t)(size_w_FEC + 3))) {
+                ok = 0;                                              /* FIFO full mid-packet: receiver resyncs on counter */
+                break;
+            }
+            size_remaining -= segment_size;
+            segment_counter++;
+        }
+        packet_counter++;
     }
-    
-    /* Calculate expected timing based on TDMA allocation */
-    /* This is a simplified version - full implementation would consider slot allocation */
-    int32_t expected_timing = 0;  /* Would calculate from TDMA tables */
-    int32_t actual_timing = (int32_t)frame_timer;
-    int32_t TA = actual_timing - expected_timing;
-    
-    /* Update TDMA table if needed */
-    if (client_addr < RADIO_ADDR_TABLE_SIZE) {
-        TDMA_table_TA[client_addr] = TA;
+    xSemaphoreGive(push_mutex);
+    return ok;
+}
+
+/* ---- FDD down master: inject a raw frame as if it came from the radio --------- */
+void Radio_InjectRawFrame(const uint8_t *frame, uint16_t size)
+{
+    uint16_t len;
+    uint32_t wr;
+
+    if (frame == NULL || size < 6U) return;
+    len = (uint16_t)(5U + frame[4] + RADIO_OFFSET_SIZE);
+    if (len > 5U + RADIO_MAX_FIELD2_SIZE || size < len) return;
+    if ((RX_FIFO_WR_point - RX_FIFO_RD_point) + len > RX_FIFO_SIZE) return;     /* full: drop */
+
+    wr = RX_FIFO_WR_point;
+    for (uint16_t i = 0; i < len; i++) {
+        RX_FIFO_data[(wr + i) & RX_FIFO_MASK] = frame[i];
     }
-    
-    return TA;
+    RX_FIFO_WR_point = wr + len;
+    RX_FIFO_last_received = wr + len;
+    if (radio_task_handle != NULL) xTaskNotifyGive(radio_task_handle);
 }
