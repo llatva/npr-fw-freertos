@@ -216,51 +216,18 @@ int main(void)
     sram_test_status = ExtSRAM_Test(&hsram);
   }
   
-  if (sram_init_status != HAL_OK || sram_test_status != HAL_OK) {
-    /* FATAL: External SRAM is REQUIRED but not working */
-    printf("\r\n");
-    printf("========================================\r\n");
-    printf("FATAL ERROR: External SRAM NOT DETECTED\r\n");
-    printf("========================================\r\n");
-    printf("\r\n");
-    printf("This firmware REQUIRES external SPI SRAM (23LC1024 or compatible)\r\n");
-    printf("to operate. The external SRAM is used for:\r\n");
-    printf("  - RX FIFO buffer (2KB)\r\n");
-    printf("  - Packet buffers\r\n");
-    printf("  - Queue storage\r\n");
-    printf("\r\n");
-    printf("Hardware Configuration:\r\n");
-    printf("  - SRAM Chip: 23LC1024 (128KB SPI SRAM)\r\n");
-    printf("  - SPI Bus: SPI3\r\n");
-    printf("  - Chip Select: PB0\r\n");
-    printf("\r\n");
-    printf("Possible causes:\r\n");
-    printf("  1. External SRAM chip not installed\r\n");
-    printf("  2. Wiring/connection issue\r\n");
-    printf("  3. SPI3 configuration problem\r\n");
-    if (sram_init_status != HAL_OK) {
-      printf("  4. SRAM initialization failed\r\n");
-    } else {
-      printf("  4. SRAM read/write test failed\r\n");
-    }
-    printf("\r\n");
-    printf("System halted. Please install external SRAM and reboot.\r\n");
-    printf("========================================\r\n");
-    
-    /* Halt the system - cannot continue without SRAM */
-    while (1) {
-      /* Blink LED to indicate error state */
-      HAL_Delay(200);
-    }
+  /* External SRAM is OPTIONAL (as in the original firmware): without it the RX FIFO
+   * falls back to the internal SRAM2 array. */
+  if (sram_init_status == HAL_OK && sram_test_status == HAL_OK) {
+    is_SRAM_ext = 1;
+    printf("Boot: External SRAM detected and tested OK\r\n");
+  } else {
+    is_SRAM_ext = 0;
+    printf("Boot: No external SRAM (init=%d test=%d) - using internal buffers\r\n",
+           (int)sram_init_status, (int)sram_test_status);
   }
-  
-  /* External SRAM is working! */
-  is_SRAM_ext = 1;  /* Mark as available for use */
-  printf("Boot: External SRAM detected and tested OK - using larger buffers\r\n");
-  printf("Boot: SRAM Size: 128KB (23LC1024)\r\n");
-  
-  /* Create Queues with EXTERNAL sizes (SRAM is mandatory) */
-  /* Always use larger queue sizes since we have external SRAM */
+
+  /* Queue sizes (independent of external SRAM presence) */
   uint8_t radio_tx_queue_size = RADIO_TX_QUEUE_SIZE_EXTERNAL;
   uint8_t eth_tx_queue_size = ETHERNET_TX_QUEUE_SIZE_EXTERNAL;
   
@@ -395,15 +362,15 @@ int main(void)
   
   /* Radio tasks - highest priority for timing-critical TDMA */
   /* Stack reduced conservatively by 10-15% based on typical usage patterns */
-  if (xTaskCreate(vRadioTask, "Radio", 220, NULL, PRIORITY_RADIO_ISR_HANDLER, &xRadioISRHandlerTask) != pdPASS) {
+  if (xTaskCreate(vRadioTask, "Radio", 320, NULL, PRIORITY_RADIO_ISR_HANDLER, &xRadioISRHandlerTask) != pdPASS) {
     printf("FATAL: Failed to create Radio task!\r\n");
     Error_Handler();
   }
-  if (xTaskCreate(vTDMATask, "TDMA", 144, NULL, PRIORITY_TDMA, &xTDMATask) != pdPASS) {
+  if (xTaskCreate(vTDMATask, "TDMA", 256, NULL, PRIORITY_TDMA, &xTDMATask) != pdPASS) {
     printf("FATAL: Failed to create TDMA task!\r\n");
     Error_Handler();
   }
-  if (xTaskCreate(vSignalingTask, "Signaling", 112, NULL, PRIORITY_SIGNALING, &xSignalingTask) != pdPASS) {
+  if (xTaskCreate(vSignalingTask, "Signaling", 224, NULL, PRIORITY_SIGNALING, &xSignalingTask) != pdPASS) {
     printf("FATAL: Failed to create Signaling task!\r\n");
     Error_Handler();
   }
@@ -633,66 +600,52 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
-  /*Configure GPIO pin Output Level - SI4463 pins */
-  HAL_GPIO_WritePin(GPIOA, SI4463_CS_PIN|SI4463_SDN_PIN, GPIO_PIN_SET);
-  
-  /*Configure GPIO pin Output Level - W5500 and SRAM pins */
-  HAL_GPIO_WritePin(GPIOB, W5500_CS_PIN|EXT_SRAM_CS_PIN, GPIO_PIN_SET);
-  
-  /*Configure GPIO pin Output Level - Status LEDs */
-  HAL_GPIO_WritePin(GPIOB, LED_RX_PIN|LED_CONNECTED_PIN, GPIO_PIN_RESET);
+  /* Initial output levels. SI4463 SDN is driven by SI4463_Init(); CS lines idle high. */
+  HAL_GPIO_WritePin(GPIOA, SI4463_CS_PIN|SI4463_SDN_PIN|W5500_CS_PIN, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOA, PTT_PA_PIN|LED_CONNECTED_PIN, GPIO_PIN_RESET);  /* PA keyed OFF */
+  HAL_GPIO_WritePin(GPIOB, EXT_SRAM_CS_PIN, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, LED_RX_PIN, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : SI4463_CS_PIN SI4463_SDN_PIN */
-  GPIO_InitStruct.Pin = SI4463_CS_PIN|SI4463_SDN_PIN;
+  /* GPIOA outputs: SI4463 CS/SDN, W5500 CS (PA11), PTT_PA (PA9), connected LED (PA12) */
+  GPIO_InitStruct.Pin = SI4463_CS_PIN|SI4463_SDN_PIN|W5500_CS_PIN|PTT_PA_PIN|LED_CONNECTED_PIN;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : W5500_CS_PIN EXT_SRAM_CS_PIN LED_RX_PIN LED_CONNECTED_PIN */
-  GPIO_InitStruct.Pin = W5500_CS_PIN|EXT_SRAM_CS_PIN|LED_RX_PIN|LED_CONNECTED_PIN;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  /* GPIOB outputs: external SRAM CS (PB0), RX LED (PB1) */
+  GPIO_InitStruct.Pin = EXT_SRAM_CS_PIN|LED_RX_PIN;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : SI4463_INT_PIN */
+  /* PA10 FDD trigger: input by default (original: G_FDD_trig_pin->input()) */
+  GPIO_InitStruct.Pin = FDD_TRIG_PIN;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(FDD_TRIG_PORT, &GPIO_InitStruct);
+
+  /* SI4463 nIRQ (PA3 -> EXTI3), active low */
   GPIO_InitStruct.Pin = SI4463_INT_PIN;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(SI4463_INT_PORT, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : W5500_INT_PIN */
+  /* W5500 INT (PA8) is polled by the Ethernet task; plain input (no EXTI9_5 consumer yet) */
   GPIO_InitStruct.Pin = W5500_INT_PIN;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(W5500_INT_PORT, &GPIO_InitStruct);
 
-  /* EXTI interrupt init - SI4463 */
-  HAL_NVIC_SetPriority(EXTI0_IRQn, 5, 0);  /* High priority for radio */
-  HAL_NVIC_EnableIRQ(EXTI0_IRQn);
-
-  /* EXTI interrupt init - W5500 */
-  HAL_NVIC_SetPriority(EXTI1_IRQn, 6, 0);  /* Medium priority for ethernet */
-  HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+  /* EXTI3 = PA3 (SI4463). Priority 5 == configMAX_SYSCALL_INTERRUPT_PRIORITY, FromISR APIs allowed. */
+  HAL_NVIC_SetPriority(SI4463_INT_EXTI_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(SI4463_INT_EXTI_IRQn);
 }
 
 /* ============================================================================ */
 /* HAL Callbacks                                                                */
 /* ============================================================================ */
 
-/**
-  * @brief  TIM2 period elapsed callback - increments microsecond overflow counter
-  * @param  htim TIM handle
-  */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
-{
-  if (htim->Instance == TIM2)
-  {
-    extern volatile uint32_t g_microsecond_timer_overflow;
-    g_microsecond_timer_overflow++;
-  }
-}
+/* Note: HAL_TIM_PeriodElapsedCallback (TIM6 HAL tick + TIM2 overflow) lives in
+ * stm32l4xx_hal_timebase_tim.c. SysTick is reserved for FreeRTOS. */
 
 /* ============================================================================ */
 /* Task Implementations - Placeholder stubs for now                             */

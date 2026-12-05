@@ -146,8 +146,8 @@ HAL_StatusTypeDef SI4463_ReadCTS(SI4463_Context_t *ctx, uint8_t *data, uint8_t l
     
     /* If data requested, read it */
     if (len > 0 && data != NULL && rx_buf[1] == SI4463_CTS_READY) {
-        uint8_t dummy_tx[32] = {0};
-        status = HAL_SPI_TransmitReceive(ctx->hspi, dummy_tx, data, len, SI4463_SPI_TIMEOUT);
+        /* RX-only; MOSI content is ignored by READ_RX_FIFO */
+        status = HAL_SPI_Receive(ctx->hspi, data, len, SI4463_SPI_TIMEOUT);
     }
     
     SI4463_CS_High(ctx);
@@ -442,7 +442,7 @@ HAL_StatusTypeDef SI4463_WriteTxFifo(SI4463_Context_t *ctx, const uint8_t *data,
 {
     HAL_StatusTypeDef status;
     uint8_t cmd = SI4463_CMD_WRITE_TX_FIFO;
-    uint8_t dummy_rx[130];
+    uint8_t dummy_rx;
     
     if (ctx == NULL || data == NULL || len == 0 || len > 129) {
         return HAL_ERROR;
@@ -456,10 +456,10 @@ HAL_StatusTypeDef SI4463_WriteTxFifo(SI4463_Context_t *ctx, const uint8_t *data,
     SI4463_CS_Low(ctx);
     
     /* Send FIFO write command */
-    status = HAL_SPI_TransmitReceive(ctx->hspi, &cmd, dummy_rx, 1, SI4463_SPI_TIMEOUT);
+    status = HAL_SPI_TransmitReceive(ctx->hspi, &cmd, &dummy_rx, 1, SI4463_SPI_TIMEOUT);
     if (status == HAL_OK) {
-        /* Send data */
-        status = HAL_SPI_TransmitReceive(ctx->hspi, (uint8_t *)data, dummy_rx, len, SI4463_SPI_TIMEOUT);
+        /* Send data (TX-only; MISO ignored) */
+        status = HAL_SPI_Transmit(ctx->hspi, (uint8_t *)data, len, SI4463_SPI_TIMEOUT);
     }
     
     SI4463_CS_High(ctx);
@@ -479,7 +479,6 @@ HAL_StatusTypeDef SI4463_ReadRxFifo(SI4463_Context_t *ctx, uint8_t *data, uint8_
 {
     HAL_StatusTypeDef status;
     uint8_t cmd = SI4463_CMD_READ_RX_FIFO;
-    uint8_t dummy_tx[130] = {0};
     uint8_t dummy_rx;
     
     if (ctx == NULL || data == NULL || len == 0 || len > 129) {
@@ -497,7 +496,8 @@ HAL_StatusTypeDef SI4463_ReadRxFifo(SI4463_Context_t *ctx, uint8_t *data, uint8_
     status = HAL_SPI_TransmitReceive(ctx->hspi, &cmd, &dummy_rx, 1, SI4463_SPI_TIMEOUT);
     if (status == HAL_OK) {
         /* Receive data */
-        status = HAL_SPI_TransmitReceive(ctx->hspi, dummy_tx, data, len, SI4463_SPI_TIMEOUT);
+        /* RX-only; MOSI content is ignored by READ_RX_FIFO */
+        status = HAL_SPI_Receive(ctx->hspi, data, len, SI4463_SPI_TIMEOUT);
     }
     
     SI4463_CS_High(ctx);

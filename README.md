@@ -38,7 +38,7 @@ Do not hardcode version strings elsewhere; use FW_VERSION as the single source f
 - **RAM**: 64 kB
 - **Radio**: Silicon Labs SI4463 transceiver
 - **Ethernet**: WIZnet W5500 controller
-- **External RAM**: **REQUIRED** 128kB SPI SRAM (23LC1024)
+- **External RAM**: optional 128kB SPI SRAM (23LC1024); without it the RX FIFO uses internal SRAM2
 
 ## Features
 
@@ -101,7 +101,7 @@ Priority 0: IDLE             - FreeRTOS idle task (configMINIMAL_STACK_SIZE)
 
 ## Build Information
 
-### Memory Usage (Version 1.8, with external SRAM - REQUIRED)
+### Memory Usage (Version 1.8, with external SRAM fitted)
 
 **Current Configuration (External SRAM Mandatory)**:
 ```
@@ -199,7 +199,7 @@ make flash
 - **Mode**: Client (configurable via telnet)
 - **Heap Size**: 16 KB (FreeRTOS - optimized for internal RAM)
 - **Buffer Sizing**: Fixed at optimal external SRAM sizes (external SRAM required)
-- **External SRAM**: 128KB 23LC1024 SPI SRAM (REQUIRED for operation)
+- **External SRAM**: 128KB 23LC1024 SPI SRAM (optional; auto-detected at boot)
 
 ### Radio Bands
 - **70cm band**: 420-450 MHz (default)
@@ -410,7 +410,7 @@ Middleware/          - FreeRTOS kernel (v11.1.0 LTS)
 
 ## Known Limitations
 
-1. **External SRAM Required**: The firmware **REQUIRES** external SPI SRAM (23LC1024, 128KB) to operate. The modem will not boot without it. This provides optimal buffer sizes for full Ethernet MTU support (1600 bytes) and enhanced radio packet handling.
+1. **External SRAM Optional**: External SPI SRAM (23LC1024, 128KB) is auto-detected at boot (as in the original firmware). Without it the modem boots and uses an internal SRAM2 RX FIFO. When fitted it provides optimal buffer sizes for full Ethernet MTU support (1600 bytes) and enhanced radio packet handling.
 2. **Configuration Persistence**: Flash save/load not yet fully implemented
 3. **Factory Reset**: Clears config but persistence not fully implemented  
 4. **Advanced Features**: Some original mbed features may need adaptation
@@ -418,7 +418,7 @@ Middleware/          - FreeRTOS kernel (v11.1.0 LTS)
 ## Development Notes
 
 ### Critical Constraints
-- **External SRAM**: MANDATORY - firmware checks on boot and halts if not present
+- **External SRAM**: optional - detected at boot; falls back to internal buffers if absent
 - **Stack Sizes**: Carefully tuned to avoid overflow (128-240 bytes)
 - **Heap Size**: 16 KB shared across all tasks (optimized from 18 KB)
 - **Buffer Sizes**: 
@@ -590,3 +590,12 @@ FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 ## 🛠️ Stability Updates 
 We conducted a deep security execution review (`REVIEW.md`). The firmware correctly patches the following hardware/memory optimizations: internally resizing packets avoiding Ethernet packet 1500-byte truncations; enforcing the Memory Map alias rules ensuring that `_estack` doesn't bleed into `SRAM2`; and creating ISR deadlock-proof `syscalls` handlers.
 Enjoy a safer Boot sequence!
+
+### 2026-12-05: v1.8.2 - Bring-up fixes from REVIEW-OPUS.md (work-order item 1)
+- HAL tick moved to TIM6 (SysTick left to FreeRTOS); `HAL_Delay`/UART timeouts work
+- GPIO map fixed (W5500 CS, connected LED, PTT_PA, FDD trigger on GPIOA); SI4463 nIRQ enabled on EXTI3
+- `GetMicrosecondTimer()` is ISR-safe; task stacks enlarged (Radio/TDMA/Signaling), large stack buffers removed
+- Telnet/SNMP no longer deadlock on the SPI3 mutex
+- External SRAM is optional again (internal SRAM2 RX FIFO fallback); heap 26KB
+- Radio core (RF link) is **not yet fixed** - see REVIEW-OPUS.md work-order items 2+
+

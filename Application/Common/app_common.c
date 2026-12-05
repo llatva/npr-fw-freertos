@@ -87,6 +87,9 @@ uint32_t CONF_TR_margain = 1300;                    /* TX/RX transition margin *
 uint32_t CONF_TA_margain = 2000;                    /* Timing advance margin */
 uint32_t CONF_delay_prepTX1_2_TX = 530;             /* Delay from prep to TX */
 
+/* Scratch for RadioTx_Enqueue (SRAM2, serialized by a critical section) */
+static RadioRxPacket_t radio_tx_scratch PLACE_IN_SRAM2;
+
 /* TDMA TX buffers (in SRAM2 to save space) */
 uint8_t TX_TDMA_intern_data[400] PLACE_IN_SRAM2;    /* TDMA allocation frame buffer */
 
@@ -158,14 +161,36 @@ uint16_t GetActiveEthernetPacketDataSize(void) {
  */
 uint32_t GetMicrosecondTimer(void)
 {
-    uint32_t timer_value;
-
-    /* TIM2 is configured as a 32-bit free-running 1 MHz counter. */
-    taskENTER_CRITICAL();
-    timer_value = __HAL_TIM_GET_COUNTER(&htim2);
-    taskEXIT_CRITICAL();
+    /* TIM2 is a 32-bit free-running 1 MHz counter; a single aligned read is atomic
+     * and safe from ISR context (no critical section needed). */
+    uint32_t timer_value = __HAL_TIM_GET_COUNTER(&htim2);
 
     return timer_value;
+}
+
+/**
+ * @brief Copy a payload into the radio TX queue without a large stack frame.
+ * @note  Callable from any task; the shared scratch item is protected by a short
+ *        critical section (memcpy + zero-timeout queue send).
+ */
+BaseType_t RadioTx_Enqueue(const uint8_t *payload, uint16_t length)
+{
+    BaseType_t rc;
+
+    if (payload == NULL || xRadioTxQueue == NULL ||
+        length == 0 || length > RADIO_PACKET_DATA_SIZE_EXTERNAL) {
+        return pdFAIL;
+    }
+
+    taskENTER_CRITICAL();
+    radio_tx_scratch.timestamp = 0;
+    radio_tx_scratch.rssi = 0;
+    radio_tx_scratch.length = length;
+    memcpy(radio_tx_scratch.data, payload, length);
+    rc = xQueueSend(xRadioTxQueue, &radio_tx_scratch, 0);
+    taskEXIT_CRITICAL();
+
+    return rc;
 }
 
 /**
@@ -194,7 +219,7 @@ void InitializeGlobalVariables(void)
             ExtSRAM_Write(&hsram, zero_buf, SRAM_RX_FIFO_BASE_ADDR + addr, 256);
         }
     }
-    /* Note: RX_FIFO_data in internal RAM is not used when external SRAM is present */
+    /* RX_FIFO_data (SRAM2) is the fallback when no external SRAM is fitted */
     
     /* Reset radio address table */
     for (i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
@@ -218,37 +243,39 @@ void InitializeGlobalVariables(void)
     TDMA_slave_last_master_top = 0;
 }
 
-/**
- * @brief Write data to RX FIFO (always uses external SRAM)
- */
+/* RX FIFO accessors: external SRAM when fitted (is_SRAM_ext), otherwise the
+ * internal SRAM2 array. Offsets are already reduced modulo the FIFO size. */
 void RX_FIFO_Write(uint16_t offset, const uint8_t *data, uint16_t length) {
-    /* Always write to external SRAM (mandatory) */
-    ExtSRAM_Write(&hsram, data, SRAM_RX_FIFO_BASE_ADDR + offset, length);
+    if (is_SRAM_ext) {
+        ExtSRAM_Write(&hsram, data, SRAM_RX_FIFO_BASE_ADDR + offset, length);
+    } else if ((uint32_t)offset + length <= RX_FIFO_SIZE) {
+        memcpy(&RX_FIFO_data[offset], data, length);
+    }
 }
 
-/**
- * @brief Read data from RX FIFO (always uses external SRAM)
- */
 void RX_FIFO_Read(uint16_t offset, uint8_t *data, uint16_t length) {
-    /* Always read from external SRAM (mandatory) */
-    ExtSRAM_Read(&hsram, data, SRAM_RX_FIFO_BASE_ADDR + offset, length);
+    if (is_SRAM_ext) {
+        ExtSRAM_Read(&hsram, data, SRAM_RX_FIFO_BASE_ADDR + offset, length);
+    } else if ((uint32_t)offset + length <= RX_FIFO_SIZE) {
+        memcpy(data, &RX_FIFO_data[offset], length);
+    }
 }
 
-/**
- * @brief Write single byte to RX FIFO (always uses external SRAM)
- */
 void RX_FIFO_WriteByte(uint16_t offset, uint8_t byte) {
-    /* Always write to external SRAM (mandatory) */
-    ExtSRAM_Write(&hsram, &byte, SRAM_RX_FIFO_BASE_ADDR + offset, 1);
+    if (is_SRAM_ext) {
+        ExtSRAM_Write(&hsram, &byte, SRAM_RX_FIFO_BASE_ADDR + offset, 1);
+    } else if (offset < RX_FIFO_SIZE) {
+        RX_FIFO_data[offset] = byte;
+    }
 }
 
-/**
- * @brief Read single byte from RX FIFO (always uses external SRAM)
- */
 uint8_t RX_FIFO_ReadByte(uint16_t offset) {
-    uint8_t byte;
-    /* Always read from external SRAM (mandatory) */
-    ExtSRAM_Read(&hsram, &byte, SRAM_RX_FIFO_BASE_ADDR + offset, 1);
+    uint8_t byte = 0;
+    if (is_SRAM_ext) {
+        ExtSRAM_Read(&hsram, &byte, SRAM_RX_FIFO_BASE_ADDR + offset, 1);
+    } else if (offset < RX_FIFO_SIZE) {
+        byte = RX_FIFO_data[offset];
+    }
     return byte;
 }
 

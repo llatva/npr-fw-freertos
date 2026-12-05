@@ -805,22 +805,10 @@ static void Signaling_FramePush(void) {
 
 static BaseType_t Signaling_QueueFrame(const uint8_t *payload, uint16_t payload_len)
 {
-    RadioRxPacket_t tx_pkt;
-
-    if (payload == NULL || hsi4463 == NULL || xRadioTxQueue == NULL) {
+    if (hsi4463 == NULL) {
         return pdFAIL;
     }
-
-    if (payload_len == 0 || payload_len > GetActiveRadioPacketDataSize()) {
-        return pdFAIL;
-    }
-
-    tx_pkt.timestamp = 0;
-    tx_pkt.rssi = 0;
-    tx_pkt.length = payload_len;
-    memcpy(tx_pkt.data, payload, payload_len);
-
-    return xQueueSend(xRadioTxQueue, &tx_pkt, 0);
+    return RadioTx_Enqueue(payload, payload_len);
 }
 
 /**

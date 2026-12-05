@@ -583,22 +583,7 @@ static uint8_t TDMA_GenerateByte(uint8_t is_sync)
 
 static BaseType_t EnqueueRadioTxPayload(const uint8_t *payload, uint16_t length)
 {
-    RadioRxPacket_t tx_pkt;
-
-    if (payload == NULL || xRadioTxQueue == NULL) {
-        return pdFAIL;
-    }
-
-    if (length == 0 || length > GetActiveRadioPacketDataSize()) {
-        return pdFAIL;
-    }
-
-    tx_pkt.timestamp = 0;
-    tx_pkt.rssi = 0;
-    tx_pkt.length = length;
-    memcpy(tx_pkt.data, payload, length);
-
-    return xQueueSend(xRadioTxQueue, &tx_pkt, 0);
+    return RadioTx_Enqueue(payload, length);
 }
 
 BaseType_t TDMA_QueueNullFrame(uint8_t size)

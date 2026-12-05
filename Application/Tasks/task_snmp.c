@@ -733,13 +733,11 @@ static void ProcessSNMPMessage(void) {
     uint16_t recv_len;
     
     /* Read UDP packet from W5500 - need to manually handle UDP header */
-    xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
     recv_len = W5500_GetRxSize(pw5500, W5500_SOCK_SNMP);
     if (recv_len > 0 && recv_len <= MAX_SNMPMSG_LEN) {
         /* Read the data including UDP header */
         W5500_RecvData(pw5500, W5500_SOCK_SNMP, request_msg.buffer, recv_len);
     }
-    xSemaphoreGive(xSPI3Mutex);
     
     if (recv_len < 8 || recv_len > MAX_SNMPMSG_LEN) {
         return;  /* Packet too small or too large */
@@ -754,10 +752,8 @@ static void ProcessSNMPMessage(void) {
     }
     
     /* Set destination IP and port */
-    xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
     W5500_WriteData(pw5500, W5500_Sn_DIPR0, W5500_SOCKET_REG_BLOCK(W5500_SOCK_SNMP), buf, 4);      /* IP */
     W5500_WriteData(pw5500, W5500_Sn_DPORT0, W5500_SOCKET_REG_BLOCK(W5500_SOCK_SNMP), buf + 4, 2); /* Port */
-    xSemaphoreGive(xSPI3Mutex);
     
     /* Remove 8-byte header and realign buffer */
     request_msg.len -= 8;
@@ -777,9 +773,7 @@ static void ProcessSNMPMessage(void) {
     
     if (ret > -1) {
         /* Send response */
-        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
         W5500_SendData(pw5500, W5500_SOCK_SNMP, response_msg.buffer, response_msg.index);
-        xSemaphoreGive(xSPI3Mutex);
         stats.responses_sent++;
     } else {
         stats.parse_errors++;
@@ -823,9 +817,7 @@ void vSNMPTask(void *argument) {
         /* Check if SNMP socket has data */
         uint16_t recv_size = 0;
         
-        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
         recv_size = W5500_GetRxSize(pw5500, W5500_SOCK_SNMP);
-        xSemaphoreGive(xSPI3Mutex);
         
         if (recv_size > 0) {
             /* Process SNMP message */

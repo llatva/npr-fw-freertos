@@ -51,7 +51,7 @@ HAL_StatusTypeDef ExtSRAM_Init(ExtSRAM_Context_t *ctx)
     /* Small delay for SRAM to stabilize. HAL_Delay may not work before scheduler
        so use TIM2 microsecond counter if available (TIM2 configured at 1MHz). */
     printf("ExtSRAM_Init: busy-waiting 10ms using TIM2\r\n");
-    if (&htim2 != NULL && htim2.Instance != NULL) {
+    if (htim2.Instance != NULL) {
         uint32_t start = __HAL_TIM_GET_COUNTER(&htim2);
         while (((uint32_t)(__HAL_TIM_GET_COUNTER(&htim2) - start)) < 10000U) {
             /* busy wait ~10ms */
@@ -114,7 +114,6 @@ HAL_StatusTypeDef ExtSRAM_Read(ExtSRAM_Context_t *ctx, uint8_t *data, uint32_t a
     HAL_StatusTypeDef status;
     uint8_t cmd[4];
     uint8_t dummy_rx[4];
-    uint8_t dummy_tx[512] = {0};
     
     if (ctx == NULL || data == NULL || size == 0) {
         return HAL_ERROR;
@@ -151,7 +150,8 @@ HAL_StatusTypeDef ExtSRAM_Read(ExtSRAM_Context_t *ctx, uint8_t *data, uint32_t a
     uint16_t offset = 0;
     while (remaining > 0 && status == HAL_OK) {
         uint16_t chunk_size = (remaining > 512) ? 512 : remaining;
-        status = HAL_SPI_TransmitReceive(ctx->hspi, dummy_tx, data + offset, chunk_size, SRAM_SPI_TIMEOUT);
+        /* RX-only: MOSI content after the address phase is ignored by the SRAM */
+        status = HAL_SPI_Receive(ctx->hspi, data + offset, chunk_size, SRAM_SPI_TIMEOUT);
         offset += chunk_size;
         remaining -= chunk_size;
     }
@@ -170,7 +170,6 @@ HAL_StatusTypeDef ExtSRAM_Write(ExtSRAM_Context_t *ctx, const uint8_t *data, uin
     HAL_StatusTypeDef status;
     uint8_t cmd[4];
     uint8_t dummy_rx[4];
-    uint8_t dummy_rx_data[512];
     
     if (ctx == NULL || data == NULL || size == 0) {
         return HAL_ERROR;
@@ -207,8 +206,7 @@ HAL_StatusTypeDef ExtSRAM_Write(ExtSRAM_Context_t *ctx, const uint8_t *data, uin
     uint16_t offset = 0;
     while (remaining > 0 && status == HAL_OK) {
         uint16_t chunk_size = (remaining > 512) ? 512 : remaining;
-        status = HAL_SPI_TransmitReceive(ctx->hspi, (uint8_t *)(data + offset), dummy_rx_data, 
-                                          chunk_size, SRAM_SPI_TIMEOUT);
+        status = HAL_SPI_Transmit(ctx->hspi, (uint8_t *)(data + offset), chunk_size, SRAM_SPI_TIMEOUT);
         offset += chunk_size;
         remaining -= chunk_size;
     }
@@ -406,9 +404,6 @@ HAL_StatusTypeDef ExtSRAM_Test(ExtSRAM_Context_t *ctx)
     if (status != HAL_OK) {
         return status;
     }
-    
-    /* Small delay */
-    vTaskDelay(pdMS_TO_TICKS(10));
     
     /* Read back test data */
     status = ExtSRAM_Read(ctx, read_data, test_address, sizeof(read_data));

@@ -76,9 +76,7 @@ static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line);
  */
 static void Telnet_OutputFunc(const uint8_t *data, uint16_t len, void *user_data) {
     if (pw5500 != NULL && data != NULL && len > 0) {
-        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
         W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)data, len);
-        xSemaphoreGive(xSPI3Mutex);
     }
 }
 
@@ -113,9 +111,7 @@ static void SendWelcomeMessage(void) {
     telnet_opts[len++] = TELNET_WILL;
     telnet_opts[len++] = TELNET_CMD_SUPPRESS_GA;
     
-    xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
     W5500_SendData(pw5500, W5500_SOCK_TELNET, telnet_opts, len);
-    xSemaphoreGive(xSPI3Mutex);
     
     /* Send welcome via CLI library */
     CLI_SendWelcome(&cli_ctx);
@@ -134,26 +130,20 @@ static void ProcessTelnetConnection(void) {
     static char cmd_line[TELNET_MAX_LINE_LEN] PLACE_IN_SRAM2;
     static int cmd_pos = 0;
     
-    xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
     sock_status = W5500_GetSocketStatus(pw5500, W5500_SOCK_TELNET);
-    xSemaphoreGive(xSPI3Mutex);
     
     /* State machine */
     switch (telnet_state) {
     case TELNET_STATE_CLOSED:
         /* Open socket */
-        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
         W5500_WriteByte(pw5500, W5500_Sn_CR, W5500_SOCKET_REG_BLOCK(W5500_SOCK_TELNET), W5500_Sn_CR_OPEN);
-        xSemaphoreGive(xSPI3Mutex);
         telnet_state = TELNET_STATE_INIT;
         break;
         
     case TELNET_STATE_INIT:
         if (sock_status == W5500_SOCK_INIT) {
             /* Start listening */
-            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
             W5500_WriteByte(pw5500, W5500_Sn_CR, W5500_SOCKET_REG_BLOCK(W5500_SOCK_TELNET), W5500_Sn_CR_LISTEN);
-            xSemaphoreGive(xSPI3Mutex);
             telnet_state = TELNET_STATE_LISTEN;
         }
         break;
@@ -175,9 +165,7 @@ static void ProcessTelnetConnection(void) {
     case TELNET_STATE_ESTABLISHED:
         /* Check for close/timeout */
         if (sock_status == W5500_SOCK_CLOSE_WAIT) {
-            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
             W5500_WriteByte(pw5500, W5500_Sn_CR, W5500_SOCKET_REG_BLOCK(W5500_SOCK_TELNET), W5500_Sn_CR_DISCON);
-            xSemaphoreGive(xSPI3Mutex);
             telnet_state = TELNET_STATE_LISTEN;
             stats.connections_active = 0;
             is_telnet_active = 0;
@@ -186,9 +174,7 @@ static void ProcessTelnetConnection(void) {
         
         /* Check for inactivity timeout */
         if ((xTaskGetTickCount() - last_activity) > pdMS_TO_TICKS(TELNET_INACTIVITY_TIMEOUT / 1000)) {
-            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
             W5500_WriteByte(pw5500, W5500_Sn_CR, W5500_SOCKET_REG_BLOCK(W5500_SOCK_TELNET), W5500_Sn_CR_DISCON);
-            xSemaphoreGive(xSPI3Mutex);
             telnet_state = TELNET_STATE_LISTEN;
             stats.connections_active = 0;
             stats.timeouts++;
@@ -203,9 +189,7 @@ static void ProcessTelnetConnection(void) {
             next_watch_tick = xTaskGetTickCount() + pdMS_TO_TICKS(CLI_WATCH_INTERVAL_MS);
         }
 
-        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
         rx_size = W5500_GetRxSize(pw5500, W5500_SOCK_TELNET);
-        xSemaphoreGive(xSPI3Mutex);
         
         if (rx_size > 0) {
             last_activity = xTaskGetTickCount();
@@ -214,9 +198,7 @@ static void ProcessTelnetConnection(void) {
                 rx_size = sizeof(rx_buffer);
             }
             
-            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
             W5500_RecvData(pw5500, W5500_SOCK_TELNET, rx_buffer, rx_size);
-            xSemaphoreGive(xSPI3Mutex);
             
             /* Process received characters */
             int echo_pos = 0;
@@ -234,9 +216,7 @@ static void ProcessTelnetConnection(void) {
                         const char *msg = "^C\r\nWatch stopped.\r\nready> ";
                         watch_mode = CLI_WATCH_NONE;
                         cmd_pos = 0;
-                        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
                         W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)msg, strlen(msg));
-                        xSemaphoreGive(xSPI3Mutex);
                     }
                     /* While watch is active, consume input bytes until Ctrl+C to avoid command interleaving. */
                     continue;
@@ -265,9 +245,7 @@ static void ProcessTelnetConnection(void) {
                     
                     /* Echo the CR/LF */
                     if (echo_pos > 0) {
-                        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
                         W5500_SendData(pw5500, W5500_SOCK_TELNET, tx_echo, echo_pos);
-                        xSemaphoreGive(xSPI3Mutex);
                     }
                     
                     /* Process command */
@@ -281,9 +259,7 @@ static void ProcessTelnetConnection(void) {
                                             watch_name);
 
                         if (wlen > 0) {
-                            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
                             W5500_SendData(pw5500, W5500_SOCK_TELNET, tx_echo, (uint16_t)wlen);
-                            xSemaphoreGive(xSPI3Mutex);
                         }
 
                         watch_mode = requested_watch;
@@ -295,9 +271,7 @@ static void ProcessTelnetConnection(void) {
 
                         /* Handle exit/logout */
                         if (result == 1) {
-                            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
                             W5500_WriteByte(pw5500, W5500_Sn_CR, W5500_SOCKET_REG_BLOCK(W5500_SOCK_TELNET), W5500_Sn_CR_DISCON);
-                            xSemaphoreGive(xSPI3Mutex);
                             telnet_state = TELNET_STATE_LISTEN;
                             stats.connections_active = 0;
                             is_telnet_active = 0;
@@ -320,18 +294,14 @@ static void ProcessTelnetConnection(void) {
                 else if (c == 0x03) {
                     cmd_pos = 0;
                     const char *msg = "^C\r\nready> ";
-                    xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
                     W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)msg, strlen(msg));
-                    xSemaphoreGive(xSPI3Mutex);
                     echo_pos = 0;
                 }
             }
             
             /* Send any remaining echo */
             if (echo_pos > 0) {
-                xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
                 W5500_SendData(pw5500, W5500_SOCK_TELNET, tx_echo, echo_pos);
-                xSemaphoreGive(xSPI3Mutex);
             }
         }
         break;

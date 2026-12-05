@@ -203,7 +203,7 @@ HAL_StatusTypeDef W5500_WriteByte(W5500_Context_t *ctx, uint16_t addr, uint8_t b
   */
 uint16_t W5500_ReadWord(W5500_Context_t *ctx, uint16_t addr, uint8_t block)
 {
-    uint8_t data[2];
+    uint8_t data[2] = {0, 0};  /* defined result if the bus lock times out */
     W5500_ReadData(ctx, addr, block, data, 2);
     return ((uint16_t)data[0] << 8) | data[1];
 }

@@ -72,7 +72,7 @@
  *----------------------------------------------------------*/
 #define configSUPPORT_STATIC_ALLOCATION         1
 #define configSUPPORT_DYNAMIC_ALLOCATION        1
-#define configTOTAL_HEAP_SIZE                   ((size_t)(24 * 1024))  /* 24KB heap - tuned after moving buffers to SRAM2 */
+#define configTOTAL_HEAP_SIZE                   ((size_t)(26 * 1024))  /* 26KB heap (+2KB for enlarged Radio/TDMA/Signaling stacks) */
 #define configAPPLICATION_ALLOCATED_HEAP        0
 
 /*-----------------------------------------------------------

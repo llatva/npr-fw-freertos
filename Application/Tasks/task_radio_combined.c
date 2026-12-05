@@ -144,7 +144,7 @@ static void ProcessRxInterrupt(uint32_t timestamp)
     uint8_t FRR[5];
     uint8_t RSSI = 0;
     uint8_t rx_size_byte = 0;
-    uint8_t rx_payload[SI4463_CONF_MAX_FIELD2_SIZE];
+    static uint8_t rx_payload[SI4463_CONF_MAX_FIELD2_SIZE];  /* radio task only; keeps stack small */
     uint16_t payload_size;
     uint16_t fifo_size;
     uint16_t wr;
@@ -239,7 +239,7 @@ static void ProcessTxInterrupt(uint32_t timestamp)
 
 static void ProcessRadioTxQueue(void)
 {
-    RadioRxPacket_t tx_pkt;
+    static RadioRxPacket_t tx_pkt PLACE_IN_SRAM2;  /* radio task only; keeps stack small */
     HAL_StatusTypeDef status;
 
     if (hsi4463 == NULL || !CONF_radio.state_ON_OFF) {
@@ -475,6 +475,10 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     if (GPIO_Pin == GPIO_PIN_3) {  /* PA3 - SI4463 INT */
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
         RadioISREvent_t event;
+
+        if (xRadioISRQueue == NULL) {
+            return;  /* IRQ before queue creation */
+        }
 
         event.timestamp = GetMicrosecondTimer();
         event.event_type = 0; /* Current merged path treats SI4463 IRQ as RX-triggered work item. */

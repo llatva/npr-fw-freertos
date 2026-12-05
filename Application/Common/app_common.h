@@ -40,7 +40,7 @@ extern "C" {
 
 /* Active RX FIFO size - always external since SRAM is mandatory */
 extern uint16_t RX_FIFO_SIZE_ACTIVE;
-#define RX_FIFO_SIZE RX_FIFO_SIZE_INTERNAL  /* Compile-time size for static array (legacy, not used) */
+#define RX_FIFO_SIZE RX_FIFO_SIZE_EXTERNAL  /* Internal (SRAM2) RX FIFO is always 2KB, used when no external SRAM is fitted */
 #define RX_FIFO_MASK (RX_FIFO_SIZE - 1)
 
 /* Queue sizes - always use external sizes (SRAM mandatory) */
@@ -252,6 +252,9 @@ uint16_t GetActiveEthernetPacketDataSize(void);
  * @return Current timestamp in microseconds
  */
 uint32_t GetMicrosecondTimer(void);
+
+/** @brief Queue a payload for radio TX (stack-light, multi-task safe). */
+BaseType_t RadioTx_Enqueue(const uint8_t *payload, uint16_t length);
 
 /**
  * @brief Initialize global variables
