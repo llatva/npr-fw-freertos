@@ -11,6 +11,9 @@
 #include "config_flash.h"
 #include "task_radio_combined.h"
 #include "task_monitor.h"
+#include "task_tdma.h"
+#include "task_dhcp_arp.h"
+#include "task_signaling.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -25,8 +28,18 @@
 
 #define SYS_DFU_ROM_BASE_ADDR 0x1FFF0000U
 
+#define CLI_SET_APPLY_NONE                     0x0000U
+#define CLI_SET_APPLY_NETCFG                   0x0001U
+#define CLI_SET_APPLY_DHCP_RESET               0x0002U
+#define CLI_SET_APPLY_RADIO_QUEUE_RESET        0x0004U
+#define CLI_SET_APPLY_CLIENT_RECONNECT         0x0008U
+#define CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED  0x0010U
+
 /* Private function prototypes -----------------------------------------------*/
 static void CLI_EnterSystemDFU(void);
+static void CLI_AppendText(char *buffer, uint16_t buffer_size, int *len, const char *text);
+static void CLI_ApplySetSideEffects(uint32_t flags, char *buffer, uint16_t buffer_size, int *len);
+static int CLI_RunNullFrameTxTest(uint16_t frame_count, uint16_t *queued, uint16_t *dropped);
 
 /* Private functions ---------------------------------------------------------*/
 
@@ -67,6 +80,94 @@ static void CLI_EnterSystemDFU(void) {
     while (1) {
         /* Should never return. */
     }
+}
+
+static void CLI_AppendText(char *buffer, uint16_t buffer_size, int *len, const char *text) {
+    int written;
+
+    if (buffer == NULL || len == NULL || text == NULL) {
+        return;
+    }
+
+    if (*len < 0) {
+        *len = 0;
+    }
+
+    if ((uint16_t)*len >= (buffer_size - 1U)) {
+        return;
+    }
+
+    written = snprintf(buffer + *len, buffer_size - (uint16_t)*len, "%s", text);
+    if (written > 0) {
+        *len += written;
+    }
+}
+
+static void CLI_ApplySetSideEffects(uint32_t flags, char *buffer, uint16_t buffer_size, int *len) {
+    if ((flags & CLI_SET_APPLY_NETCFG) != 0U) {
+        if (DHCPARPTask_ApplyNetworkConfig() == 0) {
+            CLI_AppendText(buffer, buffer_size, len, "LAN parameters applied to W5500.\r\n");
+            if ((flags & CLI_SET_APPLY_DHCP_RESET) != 0U) {
+                DHCP_ResetTable();
+                CLI_AppendText(buffer, buffer_size, len, "DHCP/ARP table reset.\r\n");
+            }
+        } else {
+            CLI_AppendText(buffer, buffer_size, len, "WARNING: LAN apply failed, reboot may be required.\r\n");
+        }
+    }
+
+    if ((flags & CLI_SET_APPLY_RADIO_QUEUE_RESET) != 0U) {
+        if (xRadioTxQueue != NULL) {
+            xQueueReset(xRadioTxQueue);
+            CLI_AppendText(buffer, buffer_size, len, "Radio TX queue flushed.\r\n");
+        }
+    }
+
+    if ((flags & CLI_SET_APPLY_CLIENT_RECONNECT) != 0U) {
+        if (!is_TDMA_master) {
+            Signaling_TriggerConnect();
+            CLI_AppendText(buffer, buffer_size, len, "Client reconnection triggered.\r\n");
+        }
+    }
+
+    if ((flags & CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED) != 0U) {
+        CLI_AppendText(buffer, buffer_size, len,
+                       "Radio PHY reconfigure pending. Use 'reboot' to apply RF changes fully.\r\n");
+    }
+}
+
+static int CLI_RunNullFrameTxTest(uint16_t frame_count, uint16_t *queued, uint16_t *dropped) {
+    uint16_t q = 0;
+    uint16_t d = 0;
+
+    if (queued != NULL) {
+        *queued = 0;
+    }
+    if (dropped != NULL) {
+        *dropped = 0;
+    }
+
+    if (!CONF_radio.state_ON_OFF || xRadioTxQueue == NULL) {
+        return -1;
+    }
+
+    for (uint16_t i = 0; i < frame_count; i++) {
+        if (TDMA_QueueNullFrame(70) == pdPASS) {
+            q++;
+        } else {
+            d++;
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+
+    if (queued != NULL) {
+        *queued = q;
+    }
+    if (dropped != NULL) {
+        *dropped = d;
+    }
+
+    return 0;
 }
 
 /* Public functions ----------------------------------------------------------*/
@@ -130,14 +231,19 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                        "  help, ?, apua     - Show this help\r\n"
                        "  version           - Show firmware version\r\n"
                        "  status            - Show detailed modem status\r\n"
+                       "  status watch      - Stream status each second (Ctrl+C to stop)\r\n"
                        "  who               - Show detailed client table\r\n"
+                       "  who watch         - Stream client table each second (Ctrl+C to stop)\r\n"
                        "  show config       - Display configuration\r\n"
                        "  show tasks        - Display FreeRTOS tasks\r\n"
                        "  show memory       - Display memory usage\r\n"
+                       "  show buffers      - Display reassembly buffers\r\n"
+                       "  display static    - Legacy alias for show buffers\r\n"
                        "  show dhcp         - Display DHCP/ARP entries\r\n"
                        "  radio on/off      - Enable/disable radio\r\n"
                        "  radio diag        - Show radio diagnostics\r\n"
                        "  test tx <count>   - Send N test packets (1-1000)\r\n"
+                       "  TX_test <seconds> - Legacy alias for RF TX test\r\n"
                        "  save              - Save configuration to flash\r\n"
                        "  set <param> <val> - Set parameter (see below)\r\n"
                        "  reset_to_default  - Factory reset (restore defaults)\r\n"
@@ -404,7 +510,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                      (unsigned int)monitor_stats.low_heap_warn_count);
             len = strlen((char *)tx_data);
         }
-        else if (strcmp(param1, "buffers") == 0) {
+        else if (strcmp(param1, "buffers") == 0 || strcmp(param1, "static") == 0) {
             size_t free_heap = xPortGetFreeHeapSize();
             len = snprintf((char *)tx_data, ctx->response_size, "Buffers (LID: ptr, last_used_ms):\r\n");
             for (int i = 0; i < RADIO_ADDR_TABLE_SIZE && len < (ctx->response_size - 80); i++) {
@@ -446,7 +552,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             }
         }
         else {
-            strcpy((char *)tx_data, "Usage: show {config|tasks|memory|dhcp}\r\n");
+            strcpy((char *)tx_data, "Usage: show {config|tasks|memory|buffers|dhcp}\r\n");
             len = strlen((char *)tx_data);
         }
     }
@@ -498,21 +604,17 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
         if (strcmp(param1, "tx") == 0) {
             int count = atoi(param2);
             if (count > 0 && count <= 1000) {
-                /* Send test packets - this requires integration with radio task
-                 * For now, provide a placeholder response */
-                len = snprintf((char *)tx_data, ctx->response_size,
-                              "Sending %d test packets...\r\n"
-                              "Note: Test packet transmission requires radio task integration.\r\n"
-                              "This feature queues packets to the radio TX buffer.\r\n",
-                              count);
-                
-                /* TODO: Implement actual test packet transmission by:
-                 * 1. Creating test UDP/IP packets with incrementing sequence numbers
-                 * 2. Queuing them to the radio TX task
-                 * 3. Tracking sent/ack/failed counts
-                 * 4. Reporting results after completion
-                 * This requires access to radio task queue and TX functions.
-                 */
+                uint16_t queued = 0;
+                uint16_t dropped = 0;
+
+                if (CLI_RunNullFrameTxTest((uint16_t)count, &queued, &dropped) != 0) {
+                    len = snprintf((char *)tx_data, ctx->response_size,
+                                   "ERROR: Radio must be ON and TX queue available for test tx.\r\n");
+                } else {
+                    len = snprintf((char *)tx_data, ctx->response_size,
+                                   "TX test complete: requested=%d queued=%u dropped=%u\r\n",
+                                   count, (unsigned int)queued, (unsigned int)dropped);
+                }
             }
             else {
                 strcpy((char *)tx_data, "Usage: test tx <count>  (count: 1-1000)\r\n");
@@ -524,8 +626,36 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             len = strlen((char *)tx_data);
         }
     }
+    /* Command: TX_test (legacy alias) */
+    else if (strcmp(cmd_str, "TX_test") == 0) {
+        int seconds = atoi(param1);
+        if (seconds > 0 && seconds <= 120) {
+            int count = seconds * 10;
+            uint16_t queued = 0;
+            uint16_t dropped = 0;
+
+            if (count > 1000) {
+                count = 1000;
+            }
+
+            if (CLI_RunNullFrameTxTest((uint16_t)count, &queued, &dropped) != 0) {
+                len = snprintf((char *)tx_data, ctx->response_size,
+                               "ERROR: Radio must be ON and TX queue available for TX_test.\r\n");
+            } else {
+                len = snprintf((char *)tx_data, ctx->response_size,
+                               "TX_test complete: duration=%ds requested=%d queued=%u dropped=%u\r\n",
+                               seconds, count, (unsigned int)queued, (unsigned int)dropped);
+            }
+        } else {
+            strcpy((char *)tx_data, "Usage: TX_test <seconds>  (seconds: 1-120)\r\n");
+            len = strlen((char *)tx_data);
+        }
+    }
     /* Command: set */
     else if (strcmp(cmd_str, "set") == 0) {
+        uint32_t set_apply_flags = CLI_SET_APPLY_NONE;
+        uint8_t set_valid = 0;
+
         if (strlen(param1) == 0 || strlen(param2) == 0) {
             strcpy((char *)tx_data, "Usage: set <param> <value>\r\n");
             len = strlen((char *)tx_data);
@@ -537,6 +667,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Network ID set to %u\r\n", CONF_radio_network_ID);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Network ID must be 0-15\r\n");
@@ -554,6 +686,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                              420 + (CONF_frequency_HD / 1000),
                              CONF_frequency_HD % 1000);
                     len = strlen((char *)tx_data);
+                    set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                    set_valid = 1;
                 }
                 else {
                     strcpy((char *)tx_data, "ERROR: Frequency must be 420-450 MHz\r\n");
@@ -572,6 +706,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Modulation set to %u\r\n", CONF_radio.modulation);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid modulation (11-14 or 20-24)\r\n");
@@ -583,11 +719,15 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 is_TDMA_master = 1;
                 strcpy((char *)tx_data, "Master mode enabled\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 is_TDMA_master = 0;
                 strcpy((char *)tx_data, "Client mode enabled\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set is_master {yes|no}\r\n");
@@ -601,6 +741,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Callsign set to %s\r\n", CONF_radio_my_callsign + 2);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid callsign\r\n");
@@ -614,6 +756,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Frequency shift set to %.3f MHz\r\n", shift_val);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: freq_shift must be -10.0 to +10.0 MHz\r\n");
@@ -627,6 +771,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "RF power set to %u\r\n", CONF_radio_PA_PWR);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: RF_power must be 0-127\r\n");
@@ -638,11 +784,13 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 CONF_radio.default_state_ON_OFF = 1;
                 strcpy((char *)tx_data, "Radio will start ON at boot\r\n");
                 len = strlen((char *)tx_data);
+                set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 CONF_radio.default_state_ON_OFF = 0;
                 strcpy((char *)tx_data, "Radio will start OFF at boot\r\n");
                 len = strlen((char *)tx_data);
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set radio_on_at_start {yes|no}\r\n");
@@ -654,16 +802,22 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 CONF_radio.master_FDD = 0;
                 strcpy((char *)tx_data, "Master FDD: no (TDD mode)\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else if (strcmp(param2, "down") == 0) {
                 CONF_radio.master_FDD = 1;
                 strcpy((char *)tx_data, "Master FDD: down\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else if (strcmp(param2, "up") == 0) {
                 CONF_radio.master_FDD = 2;
                 strcpy((char *)tx_data, "Master FDD: up\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED | CLI_SET_APPLY_RADIO_QUEUE_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set master_FDD {no|down|up}\r\n");
@@ -675,11 +829,13 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 is_telnet_active = 1;
                 strcpy((char *)tx_data, "Telnet active: yes\r\n");
                 len = strlen((char *)tx_data);
+                set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 is_telnet_active = 0;
                 strcpy((char *)tx_data, "Telnet active: no\r\n");
                 len = strlen((char *)tx_data);
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set telnet_active {yes|no}\r\n");
@@ -691,11 +847,13 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 is_telnet_routed = 1;
                 strcpy((char *)tx_data, "Telnet routed: yes\r\n");
                 len = strlen((char *)tx_data);
+                set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 is_telnet_routed = 0;
                 strcpy((char *)tx_data, "Telnet routed: no\r\n");
                 len = strlen((char *)tx_data);
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set telnet_routed {yes|no}\r\n");
@@ -707,11 +865,15 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 LAN_conf_applied.DHCP_server_active = 1;
                 strcpy((char *)tx_data, "DHCP server active: yes\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG | CLI_SET_APPLY_DHCP_RESET;
+                set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 LAN_conf_applied.DHCP_server_active = 0;
                 strcpy((char *)tx_data, "DHCP server active: no\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG | CLI_SET_APPLY_DHCP_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set DHCP_active {yes|no}\r\n");
@@ -723,11 +885,15 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 LAN_conf_applied.LAN_DNS_activ = 1;
                 strcpy((char *)tx_data, "DNS active: yes\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;
+                set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 LAN_conf_applied.LAN_DNS_activ = 0;
                 strcpy((char *)tx_data, "DNS active: no\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set DNS_active {yes|no}\r\n");
@@ -739,11 +905,15 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 LAN_conf_applied.LAN_def_route_activ = 1;
                 strcpy((char *)tx_data, "Default route active: yes\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;
+                set_valid = 1;
             }
             else if (strcmp(param2, "no") == 0 || strcmp(param2, "0") == 0) {
                 LAN_conf_applied.LAN_def_route_activ = 0;
                 strcpy((char *)tx_data, "Default route active: no\r\n");
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "Usage: set def_route_active {yes|no}\r\n");
@@ -758,6 +928,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Modem IP set to %lu.%lu.%lu.%lu\r\n", a, b, c, d);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG | CLI_SET_APPLY_DHCP_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid IP address\r\n");
@@ -772,6 +944,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Netmask set to %lu.%lu.%lu.%lu\r\n", a, b, c, d);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG | CLI_SET_APPLY_DHCP_RESET;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid netmask\r\n");
@@ -786,6 +960,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Default route set to %lu.%lu.%lu.%lu\r\n", a, b, c, d);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid IP address\r\n");
@@ -800,6 +976,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "DNS value set to %lu.%lu.%lu.%lu\r\n", a, b, c, d);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_NETCFG;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid IP address\r\n");
@@ -814,6 +992,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "IP start set to %lu.%lu.%lu.%lu\r\n", a, b, c, d);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_DHCP_RESET | CLI_SET_APPLY_CLIENT_RECONNECT;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid IP address\r\n");
@@ -828,6 +1008,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Master down IP set to %lu.%lu.%lu.%lu\r\n", a, b, c, d);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT | CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid IP address\r\n");
@@ -841,6 +1023,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Master IP size set to %lu\r\n", val);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_DHCP_RESET | CLI_SET_APPLY_CLIENT_RECONNECT;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid IP size\r\n");
@@ -854,6 +1038,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 snprintf((char *)tx_data, ctx->response_size,
                          "Client requested size set to %lu\r\n", val);
                 len = strlen((char *)tx_data);
+                set_apply_flags |= CLI_SET_APPLY_CLIENT_RECONNECT;
+                set_valid = 1;
             }
             else {
                 strcpy((char *)tx_data, "ERROR: Invalid IP size\r\n");
@@ -865,6 +1051,10 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                      "Unknown parameter: %s\r\nType 'help' for available commands\r\n",
                      param1);
             len = strlen((char *)tx_data);
+        }
+
+        if (set_valid != 0U) {
+            CLI_ApplySetSideEffects(set_apply_flags, (char *)tx_data, ctx->response_size, &len);
         }
     }
     /* Command: save */

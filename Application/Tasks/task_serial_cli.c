@@ -23,11 +23,27 @@
 #include <string.h>
 #include <stdio.h>
 
+typedef enum {
+    CLI_WATCH_NONE = 0,
+    CLI_WATCH_STATUS,
+    CLI_WATCH_WHO
+} CLIWatchMode_t;
+
 /* Private variables ---------------------------------------------------------*/
 static UART_HandleTypeDef *phuart = NULL;
 static SerialCLI_Stats_t stats = {0};
 static CLI_Context_t cli_ctx;
 static uint8_t response_buffer[CLI_MAX_RESPONSE_LEN];
+
+static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line) {
+    if (strcmp(cmd_line, "status watch") == 0) {
+        return CLI_WATCH_STATUS;
+    }
+    if (strcmp(cmd_line, "who watch") == 0) {
+        return CLI_WATCH_WHO;
+    }
+    return CLI_WATCH_NONE;
+}
 
 /* Private function prototypes -----------------------------------------------*/
 static void SerialCLI_OutputFunc(const uint8_t *data, uint16_t len, void *user_data);
@@ -69,6 +85,8 @@ void vSerialCLITask(void *argument) {
     static uint8_t rx_char;
     static char cmd_line[CLI_MAX_LINE_LEN];
     static int cmd_pos = 0;
+    static CLIWatchMode_t watch_mode = CLI_WATCH_NONE;
+    static TickType_t next_watch_tick = 0;
     HAL_StatusTypeDef status;
     
     /* Send welcome message */
@@ -77,11 +95,28 @@ void vSerialCLITask(void *argument) {
     
     /* Task main loop */
     for (;;) {
+        if (watch_mode != CLI_WATCH_NONE && (int32_t)(xTaskGetTickCount() - next_watch_tick) >= 0) {
+            const char *watch_cmd = (watch_mode == CLI_WATCH_STATUS) ? "status" : "who";
+            (void)CLI_ProcessCommand(&cli_ctx, watch_cmd);
+            next_watch_tick = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+        }
+
         /* Read one character with timeout */
         status = HAL_UART_Receive(phuart, &rx_char, 1, 100);
         
         if (status == HAL_OK) {
             stats.chars_received++;
+
+            if (watch_mode != CLI_WATCH_NONE) {
+                if (rx_char == 0x03) {
+                    watch_mode = CLI_WATCH_NONE;
+                    const char *msg = "\r\nWatch stopped.\r\n";
+                    HAL_UART_Transmit(phuart, (uint8_t *)msg, strlen(msg), 100);
+                    stats.chars_sent += strlen(msg);
+                    CLI_SendPrompt(&cli_ctx);
+                }
+                continue;
+            }
             
             /* Handle printable characters */
             if (rx_char >= 0x20 && rx_char <= 0x7E) {
@@ -114,18 +149,35 @@ void vSerialCLITask(void *argument) {
                 
                 /* Process command if not empty */
                 if (cmd_pos > 0) {
-                    int result = CLI_ProcessCommand(&cli_ctx, cmd_line);
-                    stats.commands_processed++;
-                    
-                    /* Handle special results */
-                    if (result == 1) {
-                        /* Exit requested - just reset for serial CLI */
-                        cmd_pos = 0;
-                    }
-                    else if (result == 2) {
-                        /* Reboot requested */
-                        vTaskDelay(pdMS_TO_TICKS(100));
-                        NVIC_SystemReset();
+                    CLIWatchMode_t requested_watch = CLI_ParseWatchCommand(cmd_line);
+
+                    if (requested_watch != CLI_WATCH_NONE) {
+                        const char *watch_name = (requested_watch == CLI_WATCH_STATUS) ? "status" : "who";
+                        int wlen = snprintf((char *)response_buffer, sizeof(response_buffer),
+                                            "Entering %s watch mode. Press Ctrl+C to stop.\r\n",
+                                            watch_name);
+                        if (wlen > 0) {
+                            HAL_UART_Transmit(phuart, response_buffer, (uint16_t)wlen, 100);
+                            stats.chars_sent += (uint32_t)wlen;
+                        }
+
+                        watch_mode = requested_watch;
+                        next_watch_tick = xTaskGetTickCount();
+                        stats.commands_processed++;
+                    } else {
+                        int result = CLI_ProcessCommand(&cli_ctx, cmd_line);
+                        stats.commands_processed++;
+
+                        /* Handle special results */
+                        if (result == 1) {
+                            /* Exit requested - just reset for serial CLI */
+                            cmd_pos = 0;
+                        }
+                        else if (result == 2) {
+                            /* Reboot requested */
+                            vTaskDelay(pdMS_TO_TICKS(100));
+                            NVIC_SystemReset();
+                        }
                     }
                 }
                 
@@ -133,7 +185,9 @@ void vSerialCLITask(void *argument) {
                 cmd_pos = 0;
                 
                 /* Send prompt */
-                CLI_SendPrompt(&cli_ctx);
+                if (watch_mode == CLI_WATCH_NONE) {
+                    CLI_SendPrompt(&cli_ctx);
+                }
             }
             /* Handle Ctrl+C */
             else if (rx_char == 0x03) {

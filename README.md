@@ -235,12 +235,18 @@ The `dfu` command is intentionally restricted to the local serial console.
 help, ?           - Show command list
 version           - Show firmware version and build info
 status            - Show modem status (mode, radio state, connection)
+status watch      - Stream status every second (Ctrl+C to stop)
 who               - Show master/client information and connected clients
+who watch         - Stream client table every second (Ctrl+C to stop)
 show config       - Display current configuration
 show tasks        - Display FreeRTOS tasks with stack usage
 show memory       - Display heap usage statistics
+show buffers      - Display reassembly buffers
 show dhcp         - Display DHCP/ARP table entries
+display static    - Legacy alias for show buffers
 radio on/off      - Enable/disable radio transceiver
+test tx <count>   - Queue-based RF TX test (1-1000)
+TX_test <seconds> - Legacy alias for RF TX test (1-120)
 save              - Save configuration to flash memory
 set <param> <val> - Set configuration parameter
 reset_to_default  - Factory reset (restore defaults and reboot)
@@ -271,7 +277,7 @@ ready> set is_master yes
 Master mode enabled
 ready> radio on
 Radio is now ON.
-ready> show status
+ready> status
 Modem Status:
   Mode: Master
   Radio: ON

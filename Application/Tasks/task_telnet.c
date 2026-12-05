@@ -33,6 +33,8 @@
 #define TELNET_CMD_ECHO         0x01
 #define TELNET_CMD_SUPPRESS_GA  0x03
 
+#define CLI_WATCH_INTERVAL_MS    1000U
+
 /* Private types -------------------------------------------------------------*/
 typedef enum {
     TELNET_STATE_CLOSED = 0,
@@ -41,11 +43,19 @@ typedef enum {
     TELNET_STATE_ESTABLISHED
 } TelnetState_t;
 
+typedef enum {
+    CLI_WATCH_NONE = 0,
+    CLI_WATCH_STATUS,
+    CLI_WATCH_WHO
+} CLIWatchMode_t;
+
 /* Private variables ---------------------------------------------------------*/
 static W5500_Context_t *pw5500 = NULL;
 static TelnetStats_t stats = {0};
 static TelnetState_t telnet_state = TELNET_STATE_CLOSED;
 static uint32_t last_activity = 0;
+static CLIWatchMode_t watch_mode = CLI_WATCH_NONE;
+static TickType_t next_watch_tick = 0;
 static CLI_Context_t cli_ctx;
 /* Move large CLI response buffer to SRAM2 to save main SRAM1 space (400 bytes saved) */
 static uint8_t response_buffer[CLI_MAX_RESPONSE_LEN] PLACE_IN_SRAM2;
@@ -57,6 +67,7 @@ extern volatile uint8_t is_telnet_active;
 /* Private function prototypes -----------------------------------------------*/
 static void ProcessTelnetConnection(void);
 static void Telnet_OutputFunc(const uint8_t *data, uint16_t len, void *user_data);
+static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line);
 
 /* Private functions ---------------------------------------------------------*/
 
@@ -69,6 +80,16 @@ static void Telnet_OutputFunc(const uint8_t *data, uint16_t len, void *user_data
         W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)data, len);
         xSemaphoreGive(xSPI3Mutex);
     }
+}
+
+static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line) {
+    if (strcmp(cmd_line, "status watch") == 0) {
+        return CLI_WATCH_STATUS;
+    }
+    if (strcmp(cmd_line, "who watch") == 0) {
+        return CLI_WATCH_WHO;
+    }
+    return CLI_WATCH_NONE;
 }
 
 /**
@@ -144,6 +165,7 @@ static void ProcessTelnetConnection(void) {
             stats.connections_active = 1;
             is_telnet_active = 1;
             cmd_pos = 0;
+            watch_mode = CLI_WATCH_NONE;
             last_activity = xTaskGetTickCount();
             SendWelcomeMessage();
         }
@@ -174,6 +196,12 @@ static void ProcessTelnetConnection(void) {
         }
         
         /* Check for received data */
+        if (watch_mode != CLI_WATCH_NONE && (int32_t)(xTaskGetTickCount() - next_watch_tick) >= 0) {
+            const char *watch_cmd = (watch_mode == CLI_WATCH_STATUS) ? "status" : "who";
+            (void)CLI_ProcessCommand(&cli_ctx, watch_cmd);
+            next_watch_tick = xTaskGetTickCount() + pdMS_TO_TICKS(CLI_WATCH_INTERVAL_MS);
+        }
+
         xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
         rx_size = W5500_GetRxSize(pw5500, W5500_SOCK_TELNET);
         xSemaphoreGive(xSPI3Mutex);
@@ -197,6 +225,18 @@ static void ProcessTelnetConnection(void) {
                 /* Handle telnet IAC sequences */
                 if (c == TELNET_IAC) {
                     i += 2;  /* Skip IAC and following bytes */
+                    continue;
+                }
+
+                if (watch_mode != CLI_WATCH_NONE) {
+                    if (c == 0x03) {
+                        const char *msg = "^C\r\nWatch stopped.\r\nready> ";
+                        watch_mode = CLI_WATCH_NONE;
+                        cmd_pos = 0;
+                        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
+                        W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)msg, strlen(msg));
+                        xSemaphoreGive(xSPI3Mutex);
+                    }
                     continue;
                 }
                 
@@ -230,26 +270,45 @@ static void ProcessTelnetConnection(void) {
                     
                     /* Process command */
                     cmd_line[cmd_pos] = '\0';
-                    int result = CLI_ProcessCommand(&cli_ctx, cmd_line);
-                    stats.commands_processed++;
-                    
-                    /* Handle exit/logout */
-                    if (result == 1) {
-                        xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
-                        W5500_WriteByte(pw5500, W5500_Sn_CR, W5500_SOCKET_REG_BLOCK(W5500_SOCK_TELNET), W5500_Sn_CR_DISCON);
-                        xSemaphoreGive(xSPI3Mutex);
-                        telnet_state = TELNET_STATE_LISTEN;
-                        stats.connections_active = 0;
-                        is_telnet_active = 0;
-                    }
-                    /* Handle reboot */
-                    else if (result == 2) {
-                        vTaskDelay(pdMS_TO_TICKS(100));
-                        NVIC_SystemReset();
-                    }
-                    else {
-                        /* Send prompt for normal commands */
-                        CLI_SendPrompt(&cli_ctx);
+                    CLIWatchMode_t requested_watch = CLI_ParseWatchCommand(cmd_line);
+
+                    if (requested_watch != CLI_WATCH_NONE) {
+                        const char *watch_name = (requested_watch == CLI_WATCH_STATUS) ? "status" : "who";
+                        int wlen = snprintf((char *)tx_echo, sizeof(tx_echo),
+                                            "Entering %s watch mode. Press Ctrl+C to stop.\r\n",
+                                            watch_name);
+
+                        if (wlen > 0) {
+                            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
+                            W5500_SendData(pw5500, W5500_SOCK_TELNET, tx_echo, (uint16_t)wlen);
+                            xSemaphoreGive(xSPI3Mutex);
+                        }
+
+                        watch_mode = requested_watch;
+                        next_watch_tick = xTaskGetTickCount();
+                        stats.commands_processed++;
+                    } else {
+                        int result = CLI_ProcessCommand(&cli_ctx, cmd_line);
+                        stats.commands_processed++;
+
+                        /* Handle exit/logout */
+                        if (result == 1) {
+                            xSemaphoreTake(xSPI3Mutex, portMAX_DELAY);
+                            W5500_WriteByte(pw5500, W5500_Sn_CR, W5500_SOCKET_REG_BLOCK(W5500_SOCK_TELNET), W5500_Sn_CR_DISCON);
+                            xSemaphoreGive(xSPI3Mutex);
+                            telnet_state = TELNET_STATE_LISTEN;
+                            stats.connections_active = 0;
+                            is_telnet_active = 0;
+                        }
+                        /* Handle reboot */
+                        else if (result == 2) {
+                            vTaskDelay(pdMS_TO_TICKS(100));
+                            NVIC_SystemReset();
+                        }
+                        else {
+                            /* Send prompt for normal commands */
+                            CLI_SendPrompt(&cli_ctx);
+                        }
                     }
                     
                     cmd_pos = 0;

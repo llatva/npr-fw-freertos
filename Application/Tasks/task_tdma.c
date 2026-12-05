@@ -601,6 +601,37 @@ static BaseType_t EnqueueRadioTxPayload(const uint8_t *payload, uint16_t length)
     return xQueueSend(xRadioTxQueue, &tx_pkt, 0);
 }
 
+BaseType_t TDMA_QueueNullFrame(uint8_t size)
+{
+    uint8_t null_frame[260];
+    int size_wo_FEC, size_w_FEC;
+    uint8_t rframe_length;
+
+    if (size < 2 || size > 200) {
+        return pdFAIL;
+    }
+
+    /* Build NULL frame header */
+    null_frame[0] = my_radio_client_ID + parity_bit_elab[my_radio_client_ID & 0x7F];
+    null_frame[1] = 0x00;  /* Protocol = NULL frame */
+
+    /* Pad with zeros */
+    memset(null_frame + 2, 0, size - 2);
+
+    size_wo_FEC = size;
+    size_w_FEC = FEC_SizeWithEncoding(size_wo_FEC);
+    rframe_length = size_w_FEC + 1 - SI4463_OFFSET_SIZE;
+
+    /* Build frame in TX_TDMA_intern_data */
+    TX_TDMA_intern_data[0] = 0;  /* Timer (filled later) */
+    TX_TDMA_intern_data[1] = rframe_length;
+    TX_TDMA_intern_data[2] = TDMA_GenerateByte(1);  /* TDMA byte with sync */
+
+    size_w_FEC = FEC_Encode(null_frame, TX_TDMA_intern_data + 3, size_wo_FEC);
+
+    return EnqueueRadioTxPayload(TX_TDMA_intern_data + 2, (uint16_t)(size_w_FEC + 1));
+}
+
 /**
  * @brief Get TDMA statistics
  * @param sync_count Pointer to store sync count
@@ -625,34 +656,8 @@ void TDMATask_GetStats(uint32_t *sync_count, uint32_t *timeout_count)
  */
 void TDMA_NULL_frame_init(int size)
 {
-    uint8_t null_frame[260];
-    int size_wo_FEC, size_w_FEC;
-    uint8_t rframe_length;
-    
-    /* Build NULL frame header */
-    null_frame[0] = my_radio_client_ID + parity_bit_elab[my_radio_client_ID & 0x7F];  /* Client address with parity */
-    null_frame[1] = 0x00;  /* Protocol = NULL frame */
-    
-    /* Pad with zeros */
-    memset(null_frame + 2, 0, size - 2);
-    
-    size_wo_FEC = size;
-    
-    /* Calculate FEC-encoded size */
-    size_w_FEC = FEC_SizeWithEncoding(size_wo_FEC);
-    rframe_length = size_w_FEC + 1 - SI4463_OFFSET_SIZE;
-    
-    /* Build frame in TX_TDMA_intern_data */
-    TX_TDMA_intern_data[0] = 0;  /* Timer (filled later) */
-    TX_TDMA_intern_data[1] = rframe_length;
-    TX_TDMA_intern_data[2] = TDMA_GenerateByte(1);  /* TDMA byte with sync */
-    
-    /* FEC encode */
-    size_w_FEC = FEC_Encode(null_frame, TX_TDMA_intern_data + 3, size_wo_FEC);
-    
-    /* Queue NULL frame into shared radio TX path (TDMA byte + FEC payload). */
     if (hsi4463 != NULL) {
-        (void)EnqueueRadioTxPayload(TX_TDMA_intern_data + 2, (uint16_t)(size_w_FEC + 1));
+        (void)TDMA_QueueNullFrame((uint8_t)size);
     }
 }
 
