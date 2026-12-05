@@ -62,6 +62,7 @@ static void TDMA_MasterAllocation(void);
 static void TDMA_MasterAllocationSlow(void);
 static uint32_t ComputeTxBufferSize(void);
 static uint8_t TDMA_GenerateByte(uint8_t is_sync);
+static BaseType_t EnqueueRadioTxPayload(const uint8_t *payload, uint16_t length);
 
 /**
  * @brief Compute TX buffer size (placeholder)
@@ -69,11 +70,12 @@ static uint8_t TDMA_GenerateByte(uint8_t is_sync);
  */
 static uint32_t ComputeTxBufferSize(void)
 {
-    /* TODO: Implement actual TX buffer size calculation
-     * This should return the number of frames waiting in the TX buffer
-     * For now, return 0 (no data pending)
-     */
-    return 0;
+    if (xRadioTxQueue == NULL) {
+        return 0;
+    }
+
+    /* Approximate TX pressure by queue occupancy. */
+    return (uint32_t)uxQueueMessagesWaiting(xRadioTxQueue);
 }
 
 /**
@@ -370,16 +372,20 @@ void vTDMATask(void *argument)
             if ((current_time - last_check_time) >= conf_tdma_frame_duration) {
                 /* Run allocation algorithm */
                 TDMA_MasterAllocation();
+
+                /* Queue TDMA allocation frame for transmission (TDMA byte + FEC payload). */
+                {
+                    uint16_t tx_len = (uint16_t)TX_TDMA_intern_data[1] + SI4463_OFFSET_SIZE;
+                    if (tx_len > 0) {
+                        (void)EnqueueRadioTxPayload(TX_TDMA_intern_data + 2, tx_len);
+                    }
+                }
                 
                 /* Increment frame counter */
                 tdma_frame_nb = (tdma_frame_nb + 1) & 0x1F;
                 last_check_time = current_time;
                 tdma_sync_count++;
                 
-                /* TODO-4a: Trigger SI4463 TX preparation here
-                 * The allocation frame is now in TX_TDMA_intern_data
-                 * Need to schedule TX via timer or direct call
-                 */
             }
             
         } else {
@@ -405,10 +411,10 @@ void vTDMATask(void *argument)
                     /* Check if this is our allocated slot (multiframe) */
                     if ((tdma_frame_nb & my_multiframe_mask) == 
                         (my_multiframe_id & my_multiframe_mask)) {
-                        
-                        /* This is our slot - prepare TX */
-                        /* TODO: Schedule radio TX via timer or direct call */
-                        /* For now, just count */
+                        /* Keep synchronization by emitting a NULL frame when no user payload is queued. */
+                        if (ComputeTxBufferSize() == 0) {
+                            TDMA_NULL_frame_init(70);
+                        }
                         
                         slave_alloc_rx_age++;
                     }
@@ -548,7 +554,7 @@ static uint8_t TDMA_GenerateByte(uint8_t is_sync)
         tdma_byte = 0x00;  /* Uplink (downlink bit clear) */
         
         /* Report our TX buffer usage */
-        uplink_buffer_size = 0;  /* TODO: Get actual TX buffer size */
+        uplink_buffer_size = ComputeTxBufferSize();
         if (uplink_buffer_size > 30) {
             uplink_buffer_size = 30;
         }
@@ -570,6 +576,26 @@ static uint8_t TDMA_GenerateByte(uint8_t is_sync)
     tdma_byte |= (parity << 7);
     
     return tdma_byte;
+}
+
+static BaseType_t EnqueueRadioTxPayload(const uint8_t *payload, uint16_t length)
+{
+    RadioRxPacket_t tx_pkt;
+
+    if (payload == NULL || xRadioTxQueue == NULL) {
+        return pdFAIL;
+    }
+
+    if (length == 0 || length > GetActiveRadioPacketDataSize()) {
+        return pdFAIL;
+    }
+
+    tx_pkt.timestamp = 0;
+    tx_pkt.rssi = 0;
+    tx_pkt.length = length;
+    memcpy(tx_pkt.data, payload, length);
+
+    return xQueueSend(xRadioTxQueue, &tx_pkt, 0);
 }
 
 /**
@@ -621,25 +647,9 @@ void TDMA_NULL_frame_init(int size)
     /* FEC encode */
     size_w_FEC = FEC_Encode(null_frame, TX_TDMA_intern_data + 3, size_wo_FEC);
     
-    /* Write to SI4463 TX FIFO */
+    /* Queue NULL frame into shared radio TX path (TDMA byte + FEC payload). */
     if (hsi4463 != NULL) {
-        uint16_t total_size = size_w_FEC + 3;
-        
-        /* SI4463_WriteTxFifo accepts max 129 bytes at a time */
-        if (total_size <= 129) {
-            SI4463_WriteTxFifo(hsi4463, TX_TDMA_intern_data, total_size);
-        } else {
-            /* Split into multiple writes if needed */
-            uint16_t offset = 0;
-            while (offset < total_size) {
-                uint8_t chunk_size = (total_size - offset) > 129 ? 129 : (total_size - offset);
-                SI4463_WriteTxFifo(hsi4463, TX_TDMA_intern_data + offset, chunk_size);
-                offset += chunk_size;
-            }
-        }
-        
-        /* Start TX transmission */
-        SI4463_StartTx(hsi4463, 0, size_w_FEC + 1);  /* Channel 0, size includes TDMA byte */
+        (void)EnqueueRadioTxPayload(TX_TDMA_intern_data + 2, (uint16_t)(size_w_FEC + 1));
     }
 }
 

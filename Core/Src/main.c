@@ -34,6 +34,7 @@
 #include "task_signaling.h"
 #include "task_ethernet.h"
 #include "task_dhcp_arp.h"
+#include "task_snmp.h"
 #include "task_telnet.h"
 #include "task_serial_cli.h"
 #include "task_monitor.h"
@@ -69,8 +70,7 @@ TaskHandle_t xRadioISRHandlerTask = NULL; /* legacy handle kept for Watchdog nam
 TaskHandle_t xRadioProcessingTask = NULL; /* legacy handle kept for Watchdog naming */
 TaskHandle_t xTDMATask = NULL;
 TaskHandle_t xSignalingTask = NULL;
-TaskHandle_t xEthernetRxTask = NULL;
-TaskHandle_t xEthernetTxTask = NULL;
+TaskHandle_t xEthernetTask = NULL;
 TaskHandle_t xDHCPARPTask = NULL;
 TaskHandle_t xSNMPTask = NULL;
 TaskHandle_t xTelnetTask = NULL;
@@ -80,7 +80,6 @@ TaskHandle_t xWatchdogTask = NULL;
 // Queue handles
 QueueHandle_t xRadioISRQueue = NULL;
 QueueHandle_t xRadioTxQueue = NULL;
-QueueHandle_t xEthernetRxQueue = NULL;
 QueueHandle_t xEthernetTxQueue = NULL;
 
 // Mutex handles
@@ -103,8 +102,6 @@ static void MX_USART2_UART_Init(void);
 extern void vRadioTask(void *pvParameters);
 extern void vTDMATask(void *pvParameters);
 extern void vSignalingTask(void *pvParameters);
-extern void vEthernetRxTask(void *pvParameters);
-extern void vEthernetTxTask(void *pvParameters);
 extern void vDHCPARPTask(void *pvParameters);
 extern void vSNMPTask(void *pvParameters);
 extern void vTelnetTask(void *pvParameters);
@@ -123,13 +120,8 @@ static void vWatchdogTask(void *pvParameters)
     (void)pvParameters;
     TickType_t xLastWakeTime = xTaskGetTickCount();
     
-    /* Register all tasks for monitoring */
-    Watchdog_RegisterTask(xRadioISRHandlerTask, "RadioISR", 2000);
-    Watchdog_RegisterTask(xRadioProcessingTask, "RadioProc", 2000);
+    /* Register only tasks that currently check in. */
     Watchdog_RegisterTask(xTDMATask, "TDMA", 2000);
-    Watchdog_RegisterTask(xSignalingTask, "Signaling", 5000);
-    Watchdog_RegisterTask(xEthernetRxTask, "EthRx", 2000);
-    Watchdog_RegisterTask(xEthernetTxTask, "EthTx", 2000);
     
     for (;;) {
         /* Refresh hardware watchdog */
@@ -270,11 +262,10 @@ int main(void)
   /* Create Queues with EXTERNAL sizes (SRAM is mandatory) */
   /* Always use larger queue sizes since we have external SRAM */
   uint8_t radio_tx_queue_size = RADIO_TX_QUEUE_SIZE_EXTERNAL;
-  uint8_t eth_rx_queue_size = ETHERNET_RX_QUEUE_SIZE_EXTERNAL;
   uint8_t eth_tx_queue_size = ETHERNET_TX_QUEUE_SIZE_EXTERNAL;
   
-  printf("Boot: Creating queues (RadioTx=%d, EthRx=%d, EthTx=%d)...\r\n", 
-         radio_tx_queue_size, eth_rx_queue_size, eth_tx_queue_size);
+    printf("Boot: Creating queues (RadioTx=%d, EthTx=%d)...\r\n", 
+      radio_tx_queue_size, eth_tx_queue_size);
   
   xRadioISRQueue = xQueueCreate(RADIO_ISR_QUEUE_SIZE, sizeof(RadioISREvent_t));
   if (xRadioISRQueue == NULL) {
@@ -284,11 +275,6 @@ int main(void)
   xRadioTxQueue = xQueueCreate(radio_tx_queue_size, sizeof(RadioRxPacket_t));
   if (xRadioTxQueue == NULL) {
     printf("FATAL: Failed to create RadioTx queue!\r\n");
-    Error_Handler();
-  }
-  xEthernetRxQueue = xQueueCreate(eth_rx_queue_size, sizeof(EthernetPacket_t));
-  if (xEthernetRxQueue == NULL) {
-    printf("FATAL: Failed to create EthernetRx queue!\r\n");
     Error_Handler();
   }
   xEthernetTxQueue = xQueueCreate(eth_tx_queue_size, sizeof(EthernetPacket_t));
@@ -389,6 +375,9 @@ int main(void)
   EthernetTask_Init(&hw5500);
   printf("  - DHCPARPTask_Init...\r\n");
   DHCPARPTask_Init(&hw5500);
+
+  printf("  - SNMPTask_Init...\r\n");
+  SNMPTask_Init(&hw5500);
   
   printf("  - TelnetTask_Init...\r\n");
   TelnetTask_Init(&hw5500);
@@ -420,7 +409,7 @@ int main(void)
   }
   
   /* Combined Ethernet task (RX+TX) */
-  if (xTaskCreate(vEthernetTask, "Ethernet", 180, NULL, PRIORITY_ETH_RX, NULL) != pdPASS) {
+  if (xTaskCreate(vEthernetTask, "Ethernet", 180, NULL, PRIORITY_ETH_RX, &xEthernetTask) != pdPASS) {
     printf("FATAL: Failed to create Ethernet task!\r\n");
     Error_Handler();
   }
@@ -428,6 +417,10 @@ int main(void)
   /* DHCP/ARP task */
   if (xTaskCreate(vDHCPARPTask, "DHCP/ARP", 144, NULL, PRIORITY_DHCP_ARP, NULL) != pdPASS) {
     printf("FATAL: Failed to create DHCP/ARP task!\\r\\n");
+    Error_Handler();
+  }
+  if (xTaskCreate(vSNMPTask, "SNMP", 160, NULL, PRIORITY_DHCP_ARP, &xSNMPTask) != pdPASS) {
+    printf("FATAL: Failed to create SNMP task!\r\n");
     Error_Handler();
   }
   if (xTaskCreate(vTelnetTask, "Telnet", 144, NULL, PRIORITY_TELNET, &xTelnetTask) != pdPASS) {

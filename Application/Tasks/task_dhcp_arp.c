@@ -23,7 +23,7 @@
 #include "w5500_driver.h"
 
 /* Private defines -----------------------------------------------------------*/
-#define DHCP_SOCKET                 0  /* W5500 socket for DHCP */
+#define DHCP_TASK_SOCKET            W5500_SOCK_DHCP  /* W5500 socket index for DHCP */
 #define DHCP_SERVER_PORT            67
 #define DHCP_CLIENT_PORT            68
 
@@ -410,13 +410,13 @@ static void DHCPServer(void) {
     int loc_status;
     
     // Check for received data on DHCP socket
-    RX_size = W5500_GetRxSize(pw5500, DHCP_SOCKET);
+    RX_size = W5500_GetRxSize(pw5500, DHCP_TASK_SOCKET);
     
     if (RX_size > 0) {
         // Read UDP packet (8-byte header + payload)
         uint32_t src_ip;
         uint16_t src_port;
-        size_UDP = W5500_ReadUDP(pw5500, DHCP_SOCKET, RX_data, sizeof(RX_data), &src_ip, &src_port);
+        size_UDP = W5500_ReadUDP(pw5500, DHCP_TASK_SOCKET, RX_data, sizeof(RX_data), &src_ip, &src_port);
         
         if (RX_data[8] == 1) {  // Valid DHCP request
             // Extract client MAC address
@@ -512,7 +512,7 @@ static void DHCPServer(void) {
                 DHCP_answer[index_opt_answer++] = 255;  // End
                 
                 // Send DHCP OFFER packet (broadcast to 255.255.255.255:68)
-                W5500_SendUDP(pw5500, DHCP_SOCKET, DHCP_answer, index_opt_answer, 
+                W5500_SendUDP(pw5500, DHCP_TASK_SOCKET, DHCP_answer, index_opt_answer, 
                               0xFFFFFFFF, DHCP_CLIENT_PORT);
                 
                 taskENTER_CRITICAL();
@@ -565,7 +565,7 @@ static void DHCPServer(void) {
                 DHCP_answer[index_opt_answer++] = 255;
                 
                 // Send DHCP ACK packet (broadcast to 255.255.255.255:68)
-                W5500_SendUDP(pw5500, DHCP_SOCKET, DHCP_answer, index_opt_answer, 
+                W5500_SendUDP(pw5500, DHCP_TASK_SOCKET, DHCP_answer, index_opt_answer, 
                               0xFFFFFFFF, DHCP_CLIENT_PORT);
                 
                 taskENTER_CRITICAL();
@@ -583,7 +583,7 @@ static void DHCPServer(void) {
                 DHCP_answer[index_opt_answer++] = 255;
                 
                 // Send DHCP NAK packet (broadcast to 255.255.255.255:68)
-                W5500_SendUDP(pw5500, DHCP_SOCKET, DHCP_answer, index_opt_answer, 
+                W5500_SendUDP(pw5500, DHCP_TASK_SOCKET, DHCP_answer, index_opt_answer, 
                               0xFFFFFFFF, DHCP_CLIENT_PORT);
                 
                 taskENTER_CRITICAL();

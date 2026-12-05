@@ -128,15 +128,25 @@ int FEC_Decode(uint8_t *data_out, int size_in, uint32_t *micro_BER)
 	int size_out;
 	int size_single_bloc;
 	int size_single_bloc_pl1;
+	uint16_t fifo_size;
 	uint8_t CRC_check_1, CRC_check_2, CRC_check_3, CRC_check_4;
 	uint8_t data_temp;
 	uint32_t nb_errors;
 	int i;
+	uint16_t base_ptr;
 	
 	if (data_out == NULL || micro_BER == NULL || size_in < 4) {
 		if (micro_BER) *micro_BER = 0;
 		return 0;
 	}
+
+	fifo_size = GetActiveRxFifoSize();
+	if (fifo_size == 0) {
+		*micro_BER = 0;
+		return 0;
+	}
+
+	base_ptr = RX_FIFO_RD_point;
 	
 	/* Each encoded block has size_single_bloc data bytes + 1 CRC byte */
 	size_single_bloc_pl1 = size_in / 4;
@@ -149,10 +159,10 @@ int FEC_Decode(uint8_t *data_out, int size_in, uint32_t *micro_BER)
 	CRC_check_4 = 0;
 	
 	for (i = 0; i < size_single_bloc_pl1; i++) {
-		CRC_check_1 ^= RX_FIFO_data[(RX_FIFO_RD_point + i) & RX_FIFO_MASK];
-		CRC_check_2 ^= RX_FIFO_data[(RX_FIFO_RD_point + size_single_bloc_pl1 + i) & RX_FIFO_MASK];
-		CRC_check_3 ^= RX_FIFO_data[(RX_FIFO_RD_point + 2 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
-		CRC_check_4 ^= RX_FIFO_data[(RX_FIFO_RD_point + 3 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
+		CRC_check_1 ^= RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
+		CRC_check_2 ^= RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
+		CRC_check_3 ^= RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
+		CRC_check_4 ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
 	}
 	
 	/* Count corrupted fields */
@@ -174,14 +184,14 @@ int FEC_Decode(uint8_t *data_out, int size_in, uint32_t *micro_BER)
 		if (CRC_check_1 == 0) {
 			/* Field 1 OK - copy directly */
 			for (i = 0; i < size_single_bloc; i++) {
-				data_out[i] = RX_FIFO_data[(RX_FIFO_RD_point + i) & RX_FIFO_MASK];
+				data_out[i] = RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
 			}
 		} else {
 			/* Field 1 corrupted - reconstruct from fields 2, 3, 4 */
 			for (i = 0; i < size_single_bloc; i++) {
-				data_temp  = RX_FIFO_data[(RX_FIFO_RD_point + size_single_bloc_pl1 + i) & RX_FIFO_MASK];
-				data_temp ^= RX_FIFO_data[(RX_FIFO_RD_point + 2 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
-				data_temp ^= RX_FIFO_data[(RX_FIFO_RD_point + 3 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
+				data_temp  = RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
+				data_temp ^= RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
+				data_temp ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
 				data_out[i] = data_temp;
 			}
 		}
@@ -190,14 +200,14 @@ int FEC_Decode(uint8_t *data_out, int size_in, uint32_t *micro_BER)
 		if (CRC_check_2 == 0) {
 			/* Field 2 OK */
 			for (i = 0; i < size_single_bloc; i++) {
-				data_out[size_single_bloc + i] = RX_FIFO_data[(RX_FIFO_RD_point + size_single_bloc_pl1 + i) & RX_FIFO_MASK];
+				data_out[size_single_bloc + i] = RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
 			}
 		} else {
 			/* Field 2 corrupted - reconstruct from fields 1, 3, 4 */
 			for (i = 0; i < size_single_bloc; i++) {
-				data_temp  = RX_FIFO_data[(RX_FIFO_RD_point + i) & RX_FIFO_MASK];
-				data_temp ^= RX_FIFO_data[(RX_FIFO_RD_point + 2 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
-				data_temp ^= RX_FIFO_data[(RX_FIFO_RD_point + 3 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
+				data_temp  = RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
+				data_temp ^= RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
+				data_temp ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
 				data_out[size_single_bloc + i] = data_temp;
 			}
 		}
@@ -206,14 +216,14 @@ int FEC_Decode(uint8_t *data_out, int size_in, uint32_t *micro_BER)
 		if (CRC_check_3 == 0) {
 			/* Field 3 OK */
 			for (i = 0; i < size_single_bloc; i++) {
-				data_out[2 * size_single_bloc + i] = RX_FIFO_data[(RX_FIFO_RD_point + 2 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
+				data_out[2 * size_single_bloc + i] = RX_FIFO_ReadByte((base_ptr + 2 * size_single_bloc_pl1 + i) % fifo_size);
 			}
 		} else {
 			/* Field 3 corrupted - reconstruct from fields 1, 2, 4 */
 			for (i = 0; i < size_single_bloc; i++) {
-				data_temp  = RX_FIFO_data[(RX_FIFO_RD_point + i) & RX_FIFO_MASK];
-				data_temp ^= RX_FIFO_data[(RX_FIFO_RD_point + size_single_bloc_pl1 + i) & RX_FIFO_MASK];
-				data_temp ^= RX_FIFO_data[(RX_FIFO_RD_point + 3 * size_single_bloc_pl1 + i) & RX_FIFO_MASK];
+				data_temp  = RX_FIFO_ReadByte((base_ptr + i) % fifo_size);
+				data_temp ^= RX_FIFO_ReadByte((base_ptr + size_single_bloc_pl1 + i) % fifo_size);
+				data_temp ^= RX_FIFO_ReadByte((base_ptr + 3 * size_single_bloc_pl1 + i) % fifo_size);
 				data_out[2 * size_single_bloc + i] = data_temp;
 			}
 		}

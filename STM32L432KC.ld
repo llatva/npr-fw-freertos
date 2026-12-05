@@ -11,10 +11,10 @@
  *   - Application: 254KB (0x08000000 - 0x0803F7FF)
  *   - Config Storage: 2KB (0x0803F800 - 0x0803FFFF) - Reserved for persistent config
  * 
- * - SRAM1: 64KB (0x20000000 - 0x2000FFFF)
+ * - SRAM1: 48KB (0x20000000 - 0x2000BFFF)
  *   - Interrupt vectors in RAM (if needed): 0x188 bytes
  *   - Data, BSS, heap, stacks
- *   - FreeRTOS heap: 32KB (configured in FreeRTOSConfig.h)
+ *   - FreeRTOS heap: 24KB (configured in FreeRTOSConfig.h)
  * 
  * - SRAM2: 16KB (0x10000000 - 0x10003FFF) - Can be used for DMA or special data
  ******************************************************************************
@@ -27,7 +27,7 @@ ENTRY(Reset_Handler)
 _estack = ORIGIN(SRAM1) + LENGTH(SRAM1);  /* End of SRAM1 */
 
 /* FreeRTOS heap size - defined here for linker awareness */
-_Min_Heap_Size = 0x0000;  /* 12KB for FreeRTOS heap_4 allocator (carefully tuned after SRAM2 optimization) */
+_Min_Heap_Size = 0x0000;  /* 0: FreeRTOS heap_4 is provided by ucHeap in .bss */
 _Min_Stack_Size = 0x600;  /* 1.5KB for main stack (MSP) (reduced from 2KB) */
 
 /* Specify the memory areas */

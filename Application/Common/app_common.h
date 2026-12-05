@@ -122,7 +122,6 @@ typedef struct {
 /* FreeRTOS handles - defined in main.c */
 extern QueueHandle_t xRadioISRQueue;
 extern QueueHandle_t xRadioTxQueue;
-extern QueueHandle_t xEthernetRxQueue;
 extern QueueHandle_t xEthernetTxQueue;
 
 extern SemaphoreHandle_t xSPI1Mutex;

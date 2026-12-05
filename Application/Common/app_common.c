@@ -154,21 +154,18 @@ uint16_t GetActiveEthernetPacketDataSize(void) {
 
 /**
  * @brief Get current microsecond timestamp from TIM2
- * @return Current timestamp in microseconds (48-bit resolution)
+ * @return Current timestamp in microseconds (32-bit counter)
  */
 uint32_t GetMicrosecondTimer(void)
 {
     uint32_t timer_value;
-    uint32_t overflow_count;
-    
-    /* Read atomically */
+
+    /* TIM2 is configured as a 32-bit free-running 1 MHz counter. */
     taskENTER_CRITICAL();
     timer_value = __HAL_TIM_GET_COUNTER(&htim2);
-    overflow_count = g_microsecond_timer_overflow;
     taskEXIT_CRITICAL();
-    
-    /* Combine 16-bit overflow counter and 16-bit timer */
-    return (overflow_count << 16) | (timer_value & 0xFFFF);
+
+    return timer_value;
 }
 
 /**

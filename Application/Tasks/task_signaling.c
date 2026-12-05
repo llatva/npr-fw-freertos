@@ -43,7 +43,6 @@
  */
 
 /* Private variables ---------------------------------------------------------*/
-static TaskHandle_t xSignalingTaskHandle = NULL;
 static SignalingStats_t stats = {0};
 static SI4463_Context_t *hsi4463 = NULL;  /* SI4463 radio context */
 
@@ -88,6 +87,7 @@ static void Signaling_SingleWhoisTX(uint8_t loc_ID, char *loc_callsign,
 static void Signaling_WhoisTX(void);
 static void Signaling_TXAddEntry(uint8_t *raw_data, int size);
 static void Signaling_FramePush(void);
+static BaseType_t Signaling_QueueFrame(const uint8_t *payload, uint16_t payload_len);
 static void Signaling_PeriodicCall(void);
 
 /* Helper functions ----------------------------------------------------------*/
@@ -142,7 +142,7 @@ void vSignalingTask(void *argument) {
     
     xLastWakeTime = xTaskGetTickCount();
     
-    printf("[Signaling] Task started, period=%lu ms\r\n", SIGNALING_PERIOD_MS);
+    printf("[Signaling] Task started, period=%d ms\r\n", SIGNALING_PERIOD_MS);
     
     for (;;) {
         // Wait for next period
@@ -767,9 +767,7 @@ static void Signaling_TXAddEntry(uint8_t *raw_data, int size) {
 static void Signaling_FramePush(void) {
     int size_wo_FEC;
     int size_w_FEC;
-    uint8_t rframe_length;
-    uint32_t timer_snapshot;
-    HAL_StatusTypeDef status;
+    uint16_t payload_len;
     
     /* Append END flag (0xFF) and size 0x00 */
     TX_signal_frame_raw[TX_signal_frame_point] = 0xFF;
@@ -782,48 +780,17 @@ static void Signaling_FramePush(void) {
         size_wo_FEC = 69;
     }
     
-    /* Build frame header */
-    timer_snapshot = GetMicrosecondTimer();
-    rframe_TX[0] = (timer_snapshot >> 16) & 0xFF;  /* Timer high byte */
-    
     /* FEC encode the data */
     size_w_FEC = FEC_Encode(TX_signal_frame_raw, TX_signal_frame_FEC, size_wo_FEC);
-    
-    /* Calculate packet length field for SI4463 (subtract offset) */
-    rframe_length = (size_w_FEC + 1) - SI4463_OFFSET_SIZE;
-    rframe_TX[1] = rframe_length;
-    
-    /* TDMA byte (0x00 for signaling frames) */
-    rframe_TX[2] = 0x00;
-    
-    /* Copy FEC-encoded data to TX frame */
-    memcpy(rframe_TX + 3, TX_signal_frame_FEC, size_w_FEC);
-    
-    /* Write to SI4463 TX FIFO */
-    if (hsi4463 != NULL) {
-        uint16_t total_size = size_w_FEC + 3;
-        
-        /* SI4463_WriteTxFifo accepts max 129 bytes at a time */
-        if (total_size <= 129) {
-            status = SI4463_WriteTxFifo(hsi4463, rframe_TX, total_size);
-            if (status != HAL_OK) {
-                printf("Signaling TX FIFO write error\r\n");
-            }
-        } else {
-            /* Split into multiple writes if needed */
-            uint16_t offset = 0;
-            while (offset < total_size) {
-                uint8_t chunk_size = (total_size - offset) > 129 ? 129 : (total_size - offset);
-                status = SI4463_WriteTxFifo(hsi4463, rframe_TX + offset, chunk_size);
-                if (status != HAL_OK) {
-                    printf("Signaling TX FIFO write error (chunk)\r\n");
-                    break;
-                }
-                offset += chunk_size;
-            }
-        }
-        
-        /* Increment sent frame counter */
+
+    /* Build TX payload as [TDMA byte][FEC payload]. */
+    rframe_TX[0] = 0x00;  /* TDMA byte for signaling */
+    memcpy(rframe_TX + 1, TX_signal_frame_FEC, size_w_FEC);
+    payload_len = (uint16_t)(size_w_FEC + 1);
+
+    if (Signaling_QueueFrame(rframe_TX, payload_len) != pdPASS) {
+        printf("Signaling TX queue full\r\n");
+    } else {
         taskENTER_CRITICAL();
         stats.frames_sent++;
         taskEXIT_CRITICAL();
@@ -831,6 +798,26 @@ static void Signaling_FramePush(void) {
     
     /* Reset frame pointer for next frame */
     TX_signal_frame_point = 0;
+}
+
+static BaseType_t Signaling_QueueFrame(const uint8_t *payload, uint16_t payload_len)
+{
+    RadioRxPacket_t tx_pkt;
+
+    if (payload == NULL || hsi4463 == NULL || xRadioTxQueue == NULL) {
+        return pdFAIL;
+    }
+
+    if (payload_len == 0 || payload_len > GetActiveRadioPacketDataSize()) {
+        return pdFAIL;
+    }
+
+    tx_pkt.timestamp = 0;
+    tx_pkt.rssi = 0;
+    tx_pkt.length = payload_len;
+    memcpy(tx_pkt.data, payload, payload_len);
+
+    return xQueueSend(xRadioTxQueue, &tx_pkt, 0);
 }
 
 /**
@@ -874,7 +861,9 @@ static void Signaling_PeriodicCall(void) {
             (time_counter_last_ack > SIGNALING_TIMEOUT_MULTIPLIER)) {
             // Timeout, no ACK received for long time
             my_client_radio_connexion_state = 1;
-            // TODO: Flush TX FIFO
+            if (xRadioTxQueue != NULL) {
+                xQueueReset(xRadioTxQueue);
+            }
             my_radio_client_ID = 0x7E;
             TDMA_NULL_frame_init(70);
             

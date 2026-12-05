@@ -18,6 +18,9 @@
 #include <stdio.h>
 #include <string.h>
 
+/* SI4463 interrupt interpretation masks */
+#define SYNC_DETECTED_MASK      0x01
+
 /* Protocol constants */
 #define PROTOCOL_RAW_ETHERNET   0x01
 #define PROTOCOL_IPV4_ACCESS    0x02
@@ -49,6 +52,7 @@ static uint32_t last_rx_timestamp = 0;
 static void ProcessRxInterrupt(uint32_t timestamp);
 static void ProcessTxInterrupt(uint32_t timestamp);
 static void RadioProcessingLoop(void);
+static void ProcessRadioTxQueue(void);
 static void ProcessIPv4Packet(uint8_t client_ID, uint8_t *data, uint16_t size);
 static int32_t MeasureTDMA_TA(uint32_t frame_timer, uint8_t tdma_byte, uint8_t client_byte, int frame_size);
 
@@ -122,6 +126,9 @@ void vRadioTask(void *argument)
             }
         }
 
+        /* Service queued TX frames from Ethernet segmentation path. */
+        ProcessRadioTxQueue();
+
         /* After handling any pending events, run a short processing pass to handle RX FIFO */
         RadioProcessingLoop();
     }
@@ -133,24 +140,90 @@ void vRadioTask(void *argument)
 
 static void ProcessRxInterrupt(uint32_t timestamp)
 {
-    /* Port of the RX processing loop - simplified placeholder that reads FRR and pushes packet
-     * data into RX FIFO buffer structures. For now keep behavior minimal to preserve function.
-     */
     uint8_t FRR[5];
     uint8_t RSSI = 0;
+    uint8_t rx_size_byte = 0;
+    uint8_t rx_payload[SI4463_CONF_MAX_FIELD2_SIZE];
+    uint16_t payload_size;
+    uint16_t fifo_size;
+    uint16_t wr;
+    uint16_t i;
+    uint32_t rx_timer;
+    HAL_StatusTypeDef status;
 
     /* Small delay for RSSI propagation (as original code) */
     vTaskDelay(pdMS_TO_TICKS(1));
 
-    /* Try to read FRR if driver present */
-    if (hsi4463 != NULL) {
-        if (SI4463_ReadFRR(hsi4463, FRR) == HAL_OK) {
-            RSSI = FRR[2];
+    if (hsi4463 == NULL) {
+        return;
+    }
+
+    if (SI4463_ReadFRR(hsi4463, FRR) == HAL_OK) {
+        RSSI = FRR[2];
+    }
+
+    /* First byte in SI4463 RX FIFO is the packet length field. */
+    status = SI4463_ReadRxFifo(hsi4463, &rx_size_byte, 1);
+    if (status != HAL_OK) {
+        SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
+        return;
+    }
+
+    payload_size = (uint16_t)rx_size_byte + SI4463_OFFSET_SIZE;
+    if (payload_size > SI4463_CONF_MAX_FIELD2_SIZE) {
+        payload_size = SI4463_CONF_MAX_FIELD2_SIZE;
+    }
+
+    /* Read packet payload in SI4463 FIFO-safe chunks. */
+    {
+        uint16_t offset = 0;
+        while (offset < payload_size) {
+            uint8_t chunk = (payload_size - offset > 129) ? 129 : (uint8_t)(payload_size - offset);
+            status = SI4463_ReadRxFifo(hsi4463, rx_payload + offset, chunk);
+            if (status != HAL_OK) {
+                SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
+                return;
+            }
+            offset += chunk;
         }
     }
 
-    /* For now, just log and set a marker - full FIFO handling is implemented in RadioProcessingLoop */
-    (void)RSSI;
+    fifo_size = GetActiveRxFifoSize();
+    if (fifo_size == 0 || (uint16_t)(payload_size + 5U) >= fifo_size) {
+        SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
+        return;
+    }
+
+    rx_timer = timestamp - CONF_radio.long_preamble_duration_for_TA;
+    if (is_TDMA_master && (CONF_radio.master_FDD == 2) && (rx_timer > TDMA_slave_last_master_top)) {
+        rx_timer -= TDMA_slave_last_master_top;
+    }
+
+    taskENTER_CRITICAL();
+
+    wr = RX_FIFO_WR_point;
+    RX_FIFO_WriteByte(wr % fifo_size, (uint8_t)(rx_timer & 0xFF));
+    wr++;
+    RX_FIFO_WriteByte(wr % fifo_size, (uint8_t)((rx_timer >> 8) & 0xFF));
+    wr++;
+    RX_FIFO_WriteByte(wr % fifo_size, (uint8_t)((rx_timer >> 16) & 0xFF));
+    wr++;
+    RX_FIFO_WriteByte(wr % fifo_size, RSSI);
+    wr++;
+    RX_FIFO_WriteByte(wr % fifo_size, rx_size_byte);
+    wr++;
+
+    for (i = 0; i < payload_size; i++) {
+        RX_FIFO_WriteByte(wr % fifo_size, rx_payload[i]);
+        wr++;
+    }
+
+    RX_FIFO_WR_point = wr;
+    RX_FIFO_last_received = wr;
+
+    taskEXIT_CRITICAL();
+
+    SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
 }
 
 static void ProcessTxInterrupt(uint32_t timestamp)
@@ -159,6 +232,43 @@ static void ProcessTxInterrupt(uint32_t timestamp)
     if (hsi4463 != NULL) {
         SI4463_ClearInterrupts(hsi4463, 0xFF, 0xFF);
     }
+}
+
+static void ProcessRadioTxQueue(void)
+{
+    RadioRxPacket_t tx_pkt;
+    HAL_StatusTypeDef status;
+
+    if (hsi4463 == NULL || !CONF_radio.state_ON_OFF) {
+        return;
+    }
+
+    if (xQueueReceive(xRadioTxQueue, &tx_pkt, 0) != pdTRUE) {
+        return;
+    }
+
+    if (tx_pkt.length == 0 || tx_pkt.length > GetActiveRadioPacketDataSize()) {
+        return;
+    }
+
+    status = SI4463_PrepareTX(hsi4463, 0);
+    if (status != HAL_OK) {
+        return;
+    }
+
+    {
+        uint16_t offset = 0;
+        while (offset < tx_pkt.length) {
+            uint8_t chunk = (tx_pkt.length - offset > 129) ? 129 : (uint8_t)(tx_pkt.length - offset);
+            status = SI4463_WriteTxFifo(hsi4463, tx_pkt.data + offset, chunk);
+            if (status != HAL_OK) {
+                return;
+            }
+            offset += chunk;
+        }
+    }
+
+    (void)SI4463_StartTx(hsi4463, 0, tx_pkt.length);
 }
 
 /* Simplified processing loop that calls into the same FIFO processing logic used previously.
@@ -181,6 +291,7 @@ static void RadioProcessingLoop(void)
     uint8_t segmenter_byte;
     uint8_t seg_counter, pkt_counter, is_last_seg;
     uint16_t segment_size;
+    uint16_t fifo_size;
     
     /* Check if there's data in RX FIFO */
     if (RX_FIFO_last_received <= RX_FIFO_RD_point) {
@@ -190,28 +301,38 @@ static void RadioProcessingLoop(void)
         return;
     }
     
+    fifo_size = GetActiveRxFifoSize();
+    if (fifo_size == 0) {
+        return;
+    }
+
     /* Read packet header from FIFO (5 bytes: 3-byte timer, 1-byte RSSI, 1-byte length) */
     taskENTER_CRITICAL();
     
-    frame_timer = RX_FIFO_ReadByte(RX_FIFO_RD_point & RX_FIFO_MASK);
+    frame_timer = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
     RX_FIFO_RD_point++;
-    frame_timer |= (RX_FIFO_ReadByte(RX_FIFO_RD_point & RX_FIFO_MASK) << 8);
+    frame_timer |= (RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size) << 8);
     RX_FIFO_RD_point++;
-    frame_timer |= (RX_FIFO_ReadByte(RX_FIFO_RD_point & RX_FIFO_MASK) << 16);
+    frame_timer |= (RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size) << 16);
     RX_FIFO_RD_point++;
     
     /* Skip RSSI byte */
     RX_FIFO_RD_point++;
     
-    rframe_length = RX_FIFO_ReadByte(RX_FIFO_RD_point & RX_FIFO_MASK);
+    rframe_length = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
     RX_FIFO_RD_point++;
+
+    if (rframe_length == 0) {
+        taskEXIT_CRITICAL();
+        return;
+    }
     
     /* Read TDMA byte and peek at client byte */
-    tdma_byte = RX_FIFO_ReadByte(RX_FIFO_RD_point & RX_FIFO_MASK);
+    tdma_byte = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
     RX_FIFO_RD_point++;
     
     /* Peek at client byte (inside FEC-encoded data) */
-    client_byte = RX_FIFO_ReadByte(RX_FIFO_RD_point & RX_FIFO_MASK);
+    client_byte = RX_FIFO_ReadByte(RX_FIFO_RD_point % fifo_size);
     
     /* Calculate FEC-encoded data size (subtract TDMA byte) */
     size_w_FEC = rframe_length - 1;

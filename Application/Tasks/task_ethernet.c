@@ -50,6 +50,7 @@ static uint32_t IP_CharToInt(const uint8_t *ip_bytes);
 static uint8_t LookupClientIDFromIP(uint32_t ip_addr);
 static void SegmentAndPush(const uint8_t *data_unsegmented, int total_size, uint8_t client_addr, uint8_t protocol);
 static void IP_IntToChar(uint32_t ip_int, uint8_t *ip_char);
+static HAL_StatusTypeDef ConfigureRawSocket(void);
 
 /**
  * @brief Initialize Ethernet task
@@ -83,6 +84,14 @@ void vEthernetTask(void *argument)
     uint8_t retry_count;
     
     printf("Ethernet task started\r\n");
+
+    /* Configure W5500 sockets once after scheduler starts (mutex-safe context). */
+    if (W5500_ConfigureAppSockets(hw5500) != HAL_OK) {
+        printf("Ethernet task: WARNING socket init failed\r\n");
+    }
+    if (ConfigureRawSocket() != HAL_OK) {
+        printf("Ethernet task: WARNING RAW socket init failed\r\n");
+    }
     
     /* Ensure buffer is allocated */
     if (rx_buffer == NULL) {
@@ -184,6 +193,26 @@ void vEthernetTask(void *argument)
         /* Small delay to prevent busy-waiting */
         vTaskDelay(pdMS_TO_TICKS(1));
     }
+}
+
+/**
+ * @brief Configure socket 0 in MACRAW mode for Ethernet frame bridging
+ */
+static HAL_StatusTypeDef ConfigureRawSocket(void)
+{
+    uint8_t block = W5500_SOCKET_REG_BLOCK(W5500_SOCK_RAW);
+
+    if (hw5500 == NULL) {
+        return HAL_ERROR;
+    }
+
+    /* Match original behavior: 8KB RX, 4KB TX and MACRAW mode with filtering bits. */
+    if (W5500_WriteByte(hw5500, W5500_Sn_RXBUF_SIZE, block, 0x08) != HAL_OK) return HAL_ERROR;
+    if (W5500_WriteByte(hw5500, W5500_Sn_TXBUF_SIZE, block, 0x04) != HAL_OK) return HAL_ERROR;
+    if (W5500_WriteByte(hw5500, W5500_Sn_MR, block, 0x34) != HAL_OK) return HAL_ERROR;
+    if (W5500_WriteByte(hw5500, W5500_Sn_CR, block, W5500_Sn_CR_OPEN) != HAL_OK) return HAL_ERROR;
+
+    return HAL_OK;
 }
 
 /**
