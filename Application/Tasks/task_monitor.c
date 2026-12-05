@@ -23,9 +23,13 @@
 static SI4463_Context_t *psi4463 = NULL;
 static MonitorStats_t stats = {0};
 
+/* Low-heap warning threshold in bytes. */
+#define MONITOR_LOW_HEAP_THRESHOLD_BYTES 1024U
+
 /* Private function prototypes -----------------------------------------------*/
 static void CheckTemperature(void);
 static void CheckStackUsage(void);
+static void CheckHeapUsage(void);
 
 /**
  * @brief Initialize Monitor Task
@@ -74,6 +78,9 @@ void vMonitorTask(void *argument)
         
         /* Monitor stack usage */
         CheckStackUsage();
+
+        /* Monitor heap pressure and min-watermark drift */
+        CheckHeapUsage();
         
         /* Update statistics */
         stats.check_count++;
@@ -139,6 +146,25 @@ static void CheckStackUsage(void)
 }
 
 /**
+ * @brief Check heap usage and emit warning when low
+ */
+static void CheckHeapUsage(void)
+{
+    size_t free_heap = xPortGetFreeHeapSize();
+
+    if (stats.min_heap_free == 0 || free_heap < stats.min_heap_free) {
+        stats.min_heap_free = (uint32_t)free_heap;
+    }
+
+    if (free_heap < MONITOR_LOW_HEAP_THRESHOLD_BYTES) {
+        stats.low_heap_warn_count++;
+        printf("[Monitor] WARNING: low heap=%u bytes (min=%u)\r\n",
+               (unsigned int)free_heap,
+               (unsigned int)stats.min_heap_free);
+    }
+}
+
+/**
  * @brief Get monitor task statistics
  */
 void MonitorTask_GetStats(MonitorStats_t *stats_out)
@@ -148,5 +174,7 @@ void MonitorTask_GetStats(MonitorStats_t *stats_out)
         stats_out->recal_count = stats.recal_count;
         stats_out->last_temperature = stats.last_temperature;
         stats_out->min_stack_free = stats.min_stack_free;
+        stats_out->min_heap_free = stats.min_heap_free;
+        stats_out->low_heap_warn_count = stats.low_heap_warn_count;
     }
 }

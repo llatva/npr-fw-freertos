@@ -10,6 +10,7 @@
 #include "app_common.h"
 #include "config_flash.h"
 #include "task_radio_combined.h"
+#include "task_monitor.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -335,14 +336,21 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             }
         }
         else if (strcmp(param1, "memory") == 0) {
+            MonitorStats_t monitor_stats;
             size_t free_heap = xPortGetFreeHeapSize();
             size_t min_heap = xPortGetMinimumEverFreeHeapSize();
+            MonitorTask_GetStats(&monitor_stats);
             
             snprintf((char *)tx_data, ctx->response_size,
                      "Memory Usage:\r\n"
                      "  Heap Free: %u bytes\r\n"
-                     "  Heap Min:  %u bytes\r\n",
-                     (unsigned int)free_heap, (unsigned int)min_heap);
+                     "  Heap Min:  %u bytes\r\n"
+                     "  Mon Min:   %u bytes\r\n"
+                     "  LowHeapWarn: %u\r\n",
+                     (unsigned int)free_heap,
+                     (unsigned int)min_heap,
+                     (unsigned int)monitor_stats.min_heap_free,
+                     (unsigned int)monitor_stats.low_heap_warn_count);
             len = strlen((char *)tx_data);
         }
         else if (strcmp(param1, "buffers") == 0) {

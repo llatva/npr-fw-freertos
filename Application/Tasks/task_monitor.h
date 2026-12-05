@@ -38,6 +38,8 @@ typedef struct {
     uint32_t recal_count;           /* Number of recalibrations triggered */
     int16_t last_temperature;       /* Last temperature reading (°C) */
     uint32_t min_stack_free;        /* Minimum free stack seen (words) */
+    uint32_t min_heap_free;         /* Minimum free heap seen (bytes) */
+    uint32_t low_heap_warn_count;   /* Number of low-heap warnings emitted */
 } MonitorStats_t;
 
 /* Exported functions --------------------------------------------------------*/
