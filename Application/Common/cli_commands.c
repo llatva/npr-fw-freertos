@@ -1246,7 +1246,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                            (unsigned int)ip & 0xFF);
             
             len += snprintf((char *)tx_data + len, ctx->response_size - len,
-                           "Connected Clients:\r\n");
+                           "Connected clients:\r\n");
             
             int clients = 0;
             for (int i = 0; i < RADIO_ADDR_TABLE_SIZE && len < (ctx->response_size - 100); i++) {
