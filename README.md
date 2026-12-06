@@ -70,13 +70,9 @@ Then open `http://<modem-ip>/` in a browser for the web GUI, or `telnet <modem-i
 | Document | Contents |
 |---|---|
 | [docs/BUILD.md](docs/BUILD.md) | Toolchain, build and flash commands, build options, flash layout, memory usage |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Stored configuration, defaults, radio bands |
-| [docs/CLI.md](docs/CLI.md) | Serial and telnet console usage, command list, configuration parameters, examples |
 | [docs/TELNET_COMMANDS.md](docs/TELNET_COMMANDS.md) | Full command reference |
 | [docs/WEB_GUI.md](docs/WEB_GUI.md) | Web GUI pages, endpoints and access rules |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Task design, data flow, protocol stack, memory and driver design |
-| [docs/PORT_NOTES.md](docs/PORT_NOTES.md) | Port background, code layout, verification status, known limitations |
-| [docs/CHANGELOG.md](docs/CHANGELOG.md) | Version history |
 
 ## Versioning
 
