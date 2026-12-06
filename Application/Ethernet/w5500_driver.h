@@ -110,6 +110,11 @@ extern "C" {
 #define W5500_SOCK_DHCP         3  /* DHCP client */
 #define W5500_SOCK_FDD          4  /* FDD (Full Duplex Data?) */
 #define W5500_SOCK_SNMP         5  /* SNMP agent */
+#define W5500_SOCK_HTTP0        6  /* HTTP status GUI (two sockets: 6 and 7, 1 KB buffers) */
+#define W5500_SOCK_HTTP1        7
+
+/* Set once W5500_ConfigureAppSockets() has sized all socket buffers (the HTTP task waits for it) */
+extern volatile uint8_t W5500_AppSocketsReady;
 
 /* NPR-70 uses these socket definitions */
 #define RAW_SOCKET              W5500_SOCKET_REG_BLOCK(W5500_SOCK_RAW)

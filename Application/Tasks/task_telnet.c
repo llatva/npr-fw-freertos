@@ -80,6 +80,26 @@ static void Telnet_OutputFunc(const uint8_t *data, uint16_t len, void *user_data
     }
 }
 
+/* Ctrl+C poll for long-running commands (ping). Also stops if the peer closed the connection. */
+static int Telnet_CancelPoll(void *user_data) {
+    uint8_t b[16];
+    uint16_t n;
+    int hit = 0;
+    (void)user_data;
+
+    if (W5500_GetSocketStatus(pw5500, W5500_SOCK_TELNET) != W5500_SOCK_ESTABLISHED) return 1;
+    last_activity = xTaskGetTickCount();            /* a running command is not inactivity */
+    n = W5500_GetRxSize(pw5500, W5500_SOCK_TELNET);
+    if (n == 0) return 0;
+    if (n > sizeof(b)) n = sizeof(b);
+    W5500_RecvData(pw5500, W5500_SOCK_TELNET, b, n);
+    for (uint16_t i = 0; i < n; i++) {
+        if (b[i] == TELNET_IAC) { i += 2; continue; }   /* skip option negotiation bytes */
+        if (b[i] == 0x03) hit = 1;
+    }
+    return hit;
+}
+
 static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line) {
     /* Match only explicit watch commands to keep telnet behavior deterministic. */
     if (strcmp(cmd_line, "status watch") == 0) {
@@ -324,6 +344,7 @@ int TelnetTask_Init(W5500_Context_t *w5500_ctx) {
     
     /* Initialize CLI context */
     CLI_Init(&cli_ctx, Telnet_OutputFunc, NULL, response_buffer, sizeof(response_buffer));
+    cli_ctx.cancel_poll = Telnet_CancelPoll;
     
     /* Initialize state */
     telnet_state = TELNET_STATE_CLOSED;

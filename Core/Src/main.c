@@ -37,6 +37,7 @@
 #include "task_dhcp_arp.h"
 #include "task_snmp.h"
 #include "task_telnet.h"
+#include "task_http.h"
 #include "task_serial_cli.h"
 #include "task_monitor.h"
 #include "w5500_driver.h"
@@ -403,6 +404,11 @@ int main(void)
 #endif /* BRINGUP_STAGE */
 
 #if BRINGUP_STAGE >= 1
+#if BRINGUP_STAGE >= 4
+  printf("  - HTTPTask_Init...\r\n");
+  HTTPTask_Init(&hw5500);
+#endif
+
   printf("  - SerialCLI_Init...\r\n");
   SerialCLI_Init(&huart2);
   
@@ -449,7 +455,7 @@ int main(void)
     printf("FATAL: Failed to create SNMP task!\r\n");
     Error_Handler();
   }
-  if (xTaskCreate(vTelnetTask, "Telnet", 144, NULL, PRIORITY_TELNET, &xTelnetTask) != pdPASS) {
+  if (xTaskCreate(vTelnetTask, "Telnet", TELNET_TASK_STACK_SIZE, NULL, PRIORITY_TELNET, &xTelnetTask) != pdPASS) {
     printf("FATAL: Failed to create Telnet task!\r\n");
     Error_Handler();
   }
@@ -457,6 +463,13 @@ int main(void)
 #endif /* BRINGUP_STAGE */
 
 #if BRINGUP_STAGE >= 1
+#if BRINGUP_STAGE >= 4
+  if (xTaskCreate(vHTTPTask, "HTTP", HTTP_TASK_STACK_WORDS, NULL, PRIORITY_TELNET, NULL) != pdPASS) {
+    printf("FATAL: Failed to create HTTP task!\r\n");
+    Error_Handler();
+  }
+#endif
+
   /* Serial CLI task - interactive USB console */
   if (xTaskCreate(vSerialCLITask, "SerialCLI", SERIAL_CLI_TASK_STACK_SIZE, NULL, SERIAL_CLI_TASK_PRIORITY, &xSerialCLITask) != pdPASS) {
     printf("FATAL: Failed to create SerialCLI task!\r\n");
@@ -467,7 +480,7 @@ int main(void)
 
 #if BRINGUP_STAGE >= 4
   /* Watchdog task - lowest priority, runs periodically */
-  if (xTaskCreate(vWatchdogTask, "Watchdog", 320, NULL, tskIDLE_PRIORITY + 1, &xWatchdogTask) != pdPASS) {
+  if (xTaskCreate(vWatchdogTask, "Watchdog", 256, NULL, tskIDLE_PRIORITY + 1, &xWatchdogTask) != pdPASS) {
     printf("FATAL: Failed to create Watchdog task!\r\n");
     Error_Handler();
   }

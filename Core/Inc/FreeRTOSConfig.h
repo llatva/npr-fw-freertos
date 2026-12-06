@@ -72,7 +72,7 @@
  *----------------------------------------------------------*/
 #define configSUPPORT_STATIC_ALLOCATION         1
 #define configSUPPORT_DYNAMIC_ALLOCATION        1
-#define configTOTAL_HEAP_SIZE                   ((size_t)(26 * 1024))  /* 26KB heap (+2KB for enlarged Radio/TDMA/Signaling stacks) */
+#define configTOTAL_HEAP_SIZE                   ((size_t)(29 * 1024))  /* 29KB heap: SRAM1 had ~5KB unused beyond the 1.5KB minimum ISR stack */
 #define configAPPLICATION_ALLOCATED_HEAP        0
 
 /*-----------------------------------------------------------

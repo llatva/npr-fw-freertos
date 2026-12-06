@@ -236,6 +236,15 @@ NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 
 CLI@OH1CALL>
 ```
 
+### HTTP GUI (port 80)
+Open `http://<modem-ip>/` for a status page (radio incl. callsign, link quality, traffic, network/IP settings, system), refreshed every 2 s from `/status.json`, a **Configuration** tab and a **Console info** tab.
+- **Console info** shows the output of the read-only console commands (`status`, `who`, `show config|dhcp|tasks|memory|buffers`, `radio diag`, `version`, `uptime`) exactly as the CLI prints them, via `GET /api/show?c=<command>` (streamed text, refreshed every 3 s).
+- One static page in flash (about 8 KB, no external assets, light/dark theme, works on phones); RAM cost is a task stack plus about 1.5 KB of SRAM2. Served by `Application/Tasks/task_http.c` on W5500 sockets 6 and 7 (1 KB buffers each), one request per connection.
+- **Configuration** edits callsign, mode, network ID, frequency, frequency shift, RF power, modulation, radio-on-at-start, modem IP and netmask, and offers *Save to flash*, *Radio on/off*, *Reboot* and *Factory reset*. Other parameters stay CLI-only.
+- It reuses the CLI command handlers (same validation and safe-apply logic) behind an allowlist: `set <param> <value>`, `radio on|off`, `save`, `reboot`, `reset_to_default`. Endpoints: `GET /config.json`, `POST /api/cmd?t=<token>&c=<url-encoded command>`.
+- **Ethernet side only, like telnet:** the server is part of the W5500's own TCP/IP stack, so it only sees traffic that arrived on the Ethernet port. Radio traffic is forwarded out onto the LAN and is never delivered to the modem's own sockets, so configuration cannot be reached over the radio link. Any host that can reach the modem's IP can use it (off-subnet hosts need a default route on the modem, as with telnet).
+- Requests need a per-boot token (handed out by `/config.json` to local peers) so another web page cannot make your browser change settings (CSRF). There is no password, as with telnet; protect the LAN accordingly.
+
 ### Telnet Console (Network Interface)
 Connect via telnet to port 23 for remote configuration:
 
@@ -263,6 +272,7 @@ show dhcp         - Display DHCP/ARP table entries
 display static    - Legacy alias for show buffers
 radio on/off      - Enable/disable radio transceiver
 test tx <count>   - Queue-based RF TX test (1-1000)
+ping <ip> [count] - ICMP echo over radio (default 3, Ctrl+C stops)
 TX_test <seconds> - Legacy alias for RF TX test (1-120)
 save              - Save configuration to flash memory
 set <param> <val> - Set configuration parameter
@@ -405,7 +415,7 @@ Middleware/          - FreeRTOS kernel (v11.1.0 LTS)
 - ✅ **Monitor Task**: Temperature recalibration detection, stack usage tracking
 
 ### Requires Hardware Testing (⚠️ Pending)
-- ⚠️ **End-to-end data flow**: IP ping through radio link (PC ↔ Radio ↔ Radio ↔ PC)
+- ⚠️ **End-to-end data flow**: IP ping through radio link (PC ↔ Radio ↔ Radio ↔ PC); the `ping` CLI command is implemented but untested on hardware
 - ⚠️ **SI4463 radio**: TX/RX with real RF signals and antenna
 - ⚠️ **TDMA timing**: Slot synchronization accuracy at 100ms frame rate
 - ⚠️ **DHCP operation**: Client IP assignment from master modem

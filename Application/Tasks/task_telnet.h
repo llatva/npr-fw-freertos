@@ -27,7 +27,7 @@ extern "C" {
 #include "w5500_driver.h"
 
 /* Exported constants --------------------------------------------------------*/
-#define TELNET_TASK_STACK_SIZE    (256)
+#define TELNET_TASK_STACK_SIZE    (352)  /* words: CLI_ProcessCommand frame + printf (+ping); 144 overflowed on connect */
 #define TELNET_TASK_PRIORITY      (0)  /* Lowest priority service task */
 
 #define TELNET_INACTIVITY_TIMEOUT (300000000)  /* 5 minutes in microseconds */

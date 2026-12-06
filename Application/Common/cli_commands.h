@@ -47,6 +47,9 @@ typedef struct {
     void *user_data;               /* User-specific data for callback */
     uint8_t *response_buffer;      /* Buffer for command responses */
     uint16_t response_size;        /* Size of response buffer */
+    /* Optional: returns 1 when the operator pressed Ctrl+C (consumes pending input).
+     * Long-running commands (ping) poll it; NULL = command not available on this channel. */
+    int (*cancel_poll)(void *user_data);
 } CLI_Context_t;
 
 /* Exported functions --------------------------------------------------------*/

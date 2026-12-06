@@ -487,15 +487,17 @@ HAL_StatusTypeDef W5500_InitTCPServerSocket(W5500_Context_t *ctx, uint8_t sock, 
 /**
   * @brief  Configure all application sockets
   */
+volatile uint8_t W5500_AppSocketsReady = 0;
+
 HAL_StatusTypeDef W5500_ConfigureAppSockets(W5500_Context_t *ctx)
 {
     /* Buffer sizes in KB for sockets 0..7, as the original W5500_initial_configure:
-     * 0 MACRAW, 1 telnet, 2 RTP (unused), 3 DHCP, 4 FDD (TX only), 5 SNMP, 6-7 unused.
+     * 0 MACRAW, 1 telnet, 2 RTP (unused), 3 DHCP, 4 FDD (TX only), 5 SNMP, 6-7 HTTP (1 KB each).
      * The W5500 packs the buffers in socket order into 16 KB RX + 16 KB TX, so all
      * sockets are sized before any is opened and unused ones are set to 0
      * (the reset default is 2 KB each, which would exceed 16 KB). */
-    static const uint8_t rx_kb[8] = { 8, 2, 0, 2, 0, 2, 0, 0 };
-    static const uint8_t tx_kb[8] = { 4, 2, 0, 2, 2, 2, 0, 0 };
+    static const uint8_t rx_kb[8] = { 8, 2, 0, 2, 0, 2, 1, 1 };   /* 6,7: HTTP */
+    static const uint8_t tx_kb[8] = { 4, 2, 0, 2, 2, 2, 1, 1 };
 
     if (ctx == NULL) {
         return HAL_ERROR;
@@ -523,6 +525,8 @@ HAL_StatusTypeDef W5500_ConfigureAppSockets(W5500_Context_t *ctx)
     if (W5500_InitTCPServerSocket(ctx, W5500_SOCK_TELNET, 23) != HAL_OK) {
         return HAL_ERROR;
     }
+
+    W5500_AppSocketsReady = 1;      /* HTTP sockets (6, 7) are opened by the HTTP task */
 
     return HAL_OK;
 }

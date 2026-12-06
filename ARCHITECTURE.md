@@ -32,7 +32,7 @@ The NPR-70 is a high-speed amateur radio data modem that bridges Ethernet networ
 - **FEC Error Correction**: (4,3) forward error correction with CRC validation
 - **DHCP Server**: Dynamic IP allocation for radio clients
 - **ARP Proxy**: Transparent address resolution for radio-side clients
-- **Management Interfaces**: Telnet (TCP port 23) and Serial CLI (USART2, 921600 baud)
+- **Management Interfaces**: Telnet (TCP port 23), Serial CLI (USART2, 921600 baud) and an HTTP status + configuration GUI (TCP port 80, `task_http.c`, W5500 sockets 6 and 7; same reachability as telnet: Ethernet side only)
 - **SNMP Agent**: Network management via UDP port 161
 
 ### Design Philosophy

@@ -15,6 +15,7 @@
 #include "task_tdma.h"
 #include "task_dhcp_arp.h"
 #include "task_signaling.h"
+#include "task_ethernet.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -147,6 +148,7 @@ void CLI_Init(CLI_Context_t *ctx, CLI_OutputFunc_t output_func,
     ctx->user_data = user_data;
     ctx->response_buffer = response_buffer;
     ctx->response_size = buffer_size;
+    ctx->cancel_poll = NULL;
 }
 
 /**
@@ -189,6 +191,105 @@ void CLI_SendPrompt(CLI_Context_t *ctx) {
     }
 }
 
+
+/* ping <ip> [count]: ICMP echo over the radio. Blocks the CLI task until done or Ctrl+C. */
+#define PING_TIMEOUT_MS    5000U   /* radio round trips are slow (TDMA frames) */
+#define PING_INTERVAL_MS   1000U
+#define PING_MAX_COUNT     1000U
+
+static void CLI_Print(CLI_Context_t *ctx, const char *text)
+{
+    if (ctx->output_func) ctx->output_func((const uint8_t *)text, (uint16_t)strlen(text), ctx->user_data);
+}
+
+static int CLI_ParseIPv4(const char *s, uint32_t *out)
+{
+    uint32_t ip = 0;
+    for (int i = 0; i < 4; i++) {
+        char *end;
+        unsigned long v = strtoul(s, &end, 10);
+        if (end == s || v > 255UL) return 0;
+        ip = (ip << 8) | (uint32_t)v;
+        s = end;
+        if (i < 3) { if (*s != '.') return 0; s++; }
+    }
+    if (*s != '\0') return 0;
+    *out = ip;
+    return 1;
+}
+
+static void CLI_Ping(CLI_Context_t *ctx, const char *ip_txt, const char *count_txt)
+{
+    static uint16_t ping_id;
+    char line[96];
+    uint32_t dst, count = 3, sent = 0, rcvd = 0;
+    int cancelled = 0;
+
+    if (ctx->cancel_poll == NULL) { CLI_Print(ctx, "ping: only available from serial/telnet console\r\n"); return; }
+    if (!CLI_ParseIPv4(ip_txt, &dst)) { CLI_Print(ctx, "Usage: ping <ip address> [count]\r\n"); return; }
+    if (count_txt[0] != '\0') {
+        char *end;
+        unsigned long c = strtoul(count_txt, &end, 10);
+        if (*end != '\0' || c < 1UL || c > PING_MAX_COUNT) {
+            CLI_Print(ctx, "ping: count must be 1-1000\r\n");
+            return;
+        }
+        count = (uint32_t)c;
+    }
+    if (!CONF_radio.state_ON_OFF) { CLI_Print(ctx, "ping: radio is off\r\n"); return; }
+
+    ping_id++;
+    snprintf(line, sizeof(line), "PING %s over radio, %lu request(s). Press Ctrl+C to stop.\r\n",
+             ip_txt, (unsigned long)count);
+    CLI_Print(ctx, line);
+
+    for (uint32_t seq = 0; seq < count && !cancelled; seq++) {
+        TickType_t t0;
+        uint32_t src, rtt;
+        uint8_t ttl;
+        int r = Eth_PingSend(dst, ping_id, (uint16_t)seq);
+
+        if (r != 0) {
+            CLI_Print(ctx, (r == -1) ? "ping: no radio route to that address (link down, or not a radio destination)\r\n"
+                                     : "ping: radio TX queue busy, request not sent\r\n");
+            break;
+        }
+        sent++;
+        t0 = xTaskGetTickCount();
+        int got = 0;
+        /* Wait for the reply (or the timeout), then pad to the interval so requests are paced */
+        for (;;) {
+            uint32_t el = (uint32_t)(xTaskGetTickCount() - t0) * 1000U / configTICK_RATE_HZ;
+            if (ctx->cancel_poll(ctx->user_data)) { cancelled = 1; break; }
+            if (!got && Eth_PingGetReply(&src, &ttl, &rtt)) {
+                got = 1;
+                rcvd++;
+                snprintf(line, sizeof(line), "Reply from %u.%u.%u.%u: seq=%lu ttl=%u time=%lu ms\r\n",
+                         (unsigned)(src >> 24), (unsigned)((src >> 16) & 255U), (unsigned)((src >> 8) & 255U),
+                         (unsigned)(src & 255U), (unsigned long)seq, (unsigned)ttl, (unsigned long)rtt);
+                CLI_Print(ctx, line);
+            }
+            if (got ? (el >= PING_INTERVAL_MS) : (el >= PING_TIMEOUT_MS)) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (!got && !cancelled) {
+            snprintf(line, sizeof(line), "Request timeout: seq=%lu\r\n", (unsigned long)seq);
+            CLI_Print(ctx, line);
+        }
+    }
+    if (cancelled) CLI_Print(ctx, "^C\r\n");
+    snprintf(line, sizeof(line), "--- %s ping statistics ---\r\n%lu sent, %lu received, %lu%% loss\r\n",
+             ip_txt, (unsigned long)sent, (unsigned long)rcvd,
+             (unsigned long)(sent ? ((sent - rcvd) * 100UL / sent) : 0UL));
+    CLI_Print(ctx, line);
+}
+
+/* Send what is buffered so far and start over: lets long outputs exceed the response buffer. */
+#define CLI_FLUSH() do { \
+        if (len > (int)ctx->response_size - 1) { len = (int)ctx->response_size - 1; } \
+        if (ctx->output_func && len > 0) { ctx->output_func(tx_data, (uint16_t)len, ctx->user_data); } \
+        len = 0; } while (0)
+
 /**
  * @brief Process CLI command
  */
@@ -208,7 +309,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
         if (ctx->output_func) {
             static const char help_part0[] =
                 "Available commands:\r\n"
-                "  help, ?, apua     - Show this help\r\n"
+                "  help, ?           - Show this help\r\n"
                 "  version, ver      - Show firmware version\r\n"
                 "  uptime            - Show time since boot\r\n"
                 "  status            - Show detailed modem status\r\n"
@@ -225,7 +326,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 "  show dhcp         - Display DHCP/ARP entries\r\n"
                 "  radio on/off      - Enable/disable radio\r\n"
                 "  radio diag        - Show radio diagnostics\r\n"
-                "  test tx <count>   - Send N test packets (1-1000)\r\n";
+                "  test tx <count>   - Send N test packets (1-1000)\r\n"
+                "  ping <ip> [count] - ICMP echo over radio (default 3, Ctrl+C stops)\r\n";
             ctx->output_func((const uint8_t *)help_part1, sizeof(help_part1) - 1U, ctx->user_data);
             static const char help_part2[] =
                 "  TX_test <seconds> - Legacy alias for RF TX test\r\n"
@@ -258,6 +360,11 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                  "FreeRTOS: v11.1.0 LTS\r\n",
                  FW_VERSION, __DATE__, __TIME__);
         len = strlen((char *)tx_data);
+    }
+    /* Command: ping <ip> [count] */
+    else if (strcmp(cmd_str, "ping") == 0) {
+        CLI_Ping(ctx, param1, param2);
+        len = 0;
     }
     /* Command: uptime */
     else if (strcmp(cmd_str, "uptime") == 0) {
@@ -295,6 +402,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 TA_km = TDMA_table_TA[my_radio_client_ID] / 10; /* TA in units, convert to km (0.15 factor) */
             }
             
+            CLI_FLUSH();
             len += snprintf((char *)tx_data + len, ctx->response_size - len,
                      "\r\nLink Quality:\r\n"
                      "  Timing Advance: %ld units (%.1f km)\r\n"
@@ -308,13 +416,15 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 rssi_down = ((float)G_downlink_RSSI / 512.0f) - 136.0f;
                 ber_down = ((float)G_downlink_BER) / 500.0f;
                 
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "\r\nDownlink:\r\n"
                          "  RSSI: %.1f dBm\r\n"
                          "  BER: %.2f%%\r\n",
                          rssi_down, ber_down);
             } else if (!is_TDMA_master) {
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "\r\nDownlink:\r\n"
                          "  RSSI: -- dBm\r\n"
                          "  BER: --%%\r\n");
@@ -326,13 +436,15 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                 rssi_up = ((float)G_radio_addr_table_RSSI[my_radio_client_ID] / 2.0f) - 136.0f;
                 ber_up = ((float)G_radio_addr_table_BER[my_radio_client_ID]) / 500.0f;
                 
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "\r\nUplink:\r\n"
                          "  RSSI: %.1f dBm\r\n"
                          "  BER: %.2f%%\r\n",
                          rssi_up, ber_up);
             } else if (!is_TDMA_master) {
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "\r\nUplink:\r\n"
                          "  RSSI: -- dBm\r\n"
                          "  BER: --%%\r\n");
@@ -340,6 +452,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
         }
         
         /* Packet counters */
+        CLI_FLUSH();
         len += snprintf((char *)tx_data + len, ctx->response_size - len,
                  "\r\nPacket Counters:\r\n"
                  "  RX Ethernet: %lu\r\n"
@@ -366,6 +479,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                      CONF_modem_MAC[0], CONF_modem_MAC[1], CONF_modem_MAC[2],
                      CONF_modem_MAC[3], CONF_modem_MAC[4], CONF_modem_MAC[5]);
             
+            CLI_FLUSH();
             len += snprintf((char *)tx_data + len, ctx->response_size - len,
                      "  ext_SRAM: %s\r\n"
                      "  frequency: %u.%03u MHz\r\n"
@@ -378,6 +492,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                      CONF_radio_PA_PWR,
                      CONF_radio.modulation);
             
+            CLI_FLUSH();
             len += snprintf((char *)tx_data + len, ctx->response_size - len,
                      "  radio_netw_ID: %u\r\n"
                      "  radio_on_at_start: %s\r\n"
@@ -389,6 +504,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                      yes_no[is_telnet_routed ? 1 : 0]);
             
             ip = LAN_conf_applied.LAN_modem_IP;
+            CLI_FLUSH();
             len += snprintf((char *)tx_data + len, ctx->response_size - len,
                      "  modem_IP: %u.%u.%u.%u\r\n",
                      (unsigned int)(ip >> 24) & 0xFF,
@@ -397,6 +513,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                      (unsigned int)ip & 0xFF);
             
             ip = LAN_conf_applied.LAN_subnet_mask;
+            CLI_FLUSH();
             len += snprintf((char *)tx_data + len, ctx->response_size - len,
                      "  netmask: %u.%u.%u.%u\r\n",
                      (unsigned int)(ip >> 24) & 0xFF,
@@ -405,14 +522,16 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                      (unsigned int)ip & 0xFF);
             
             if (is_TDMA_master) {
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "  master_FDD: %s\r\n",
                          fdd_mode[CONF_radio.master_FDD]);
             }
             
             if (is_TDMA_master && CONF_radio.master_FDD < 2) {
                 ip = CONF_radio_IP_start;
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "  IP_begin: %u.%u.%u.%u\r\n"
                          "  master_IP_size: %lu\r\n",
                          (unsigned int)(ip >> 24) & 0xFF,
@@ -422,7 +541,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                          (unsigned long)CONF_radio_IP_size);
                 
                 ip = LAN_conf_applied.LAN_def_route;
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "  def_route_active: %s\r\n"
                          "  def_route_val: %u.%u.%u.%u\r\n",
                          yes_no[LAN_conf_applied.LAN_def_route_activ],
@@ -432,7 +552,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                          (unsigned int)ip & 0xFF);
                 
                 ip = LAN_conf_applied.LAN_DNS_value;
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "  DNS_active: %s\r\n"
                          "  DNS_value: %u.%u.%u.%u\r\n",
                          yes_no[LAN_conf_applied.LAN_DNS_activ],
@@ -444,7 +565,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             
             if (is_TDMA_master && CONF_radio.master_FDD == 2) {
                 ip = CONF_master_down_IP;
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "  master_down_IP: %u.%u.%u.%u\r\n",
                          (unsigned int)(ip >> 24) & 0xFF,
                          (unsigned int)(ip >> 16) & 0xFF,
@@ -454,7 +576,8 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             
             if (!is_TDMA_master) {
                 ip = CONF_radio_IP_start;
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                CLI_FLUSH();
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
                          "  IP_begin: %u.%u.%u.%u\r\n"
                          "  client_req_size: %lu\r\n"
                          "  DHCP_active: %s\r\n",
@@ -467,8 +590,17 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             }
         }
         else if (strcmp(param1, "tasks") == 0) {
-            TaskStatus_t task_stats[16];
+            /* Snapshot buffer is static (SRAM2): 16 x 36 bytes on the stack would overflow the
+             * small console task stacks. A flag keeps serial and telnet from sharing it. */
+            static TaskStatus_t task_stats[16] PLACE_IN_SRAM2;
+            static volatile uint8_t task_stats_busy;
             UBaseType_t task_count = uxTaskGetNumberOfTasks();
+            if (task_stats_busy) {
+                strcpy((char *)tx_data, "Busy, try again\r\n");
+                len = strlen((char *)tx_data);
+                goto send_response;
+            }
+            task_stats_busy = 1;
             if (task_count > 16) task_count = 16;
             
             task_count = uxTaskGetSystemState(task_stats, task_count, NULL);
@@ -483,6 +615,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
                                (unsigned int)task_stats[i].uxCurrentPriority,
                                (unsigned int)task_stats[i].usStackHighWaterMark);
             }
+            task_stats_busy = 0;
         }
         else if (strcmp(param1, "memory") == 0) {
             /* Linker-provided region boundaries (see STM32L432KC.ld) */
@@ -1235,6 +1368,7 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
         len = 0;
     }
     
+send_response:
     /* snprintf returns the untruncated length: never send more than the buffer holds */
     if (len >= (int)ctx->response_size) {
         len = (int)ctx->response_size - 1;

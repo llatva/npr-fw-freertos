@@ -65,6 +65,7 @@ C_SOURCES += Application/Tasks/task_signaling.c
 C_SOURCES += Application/Tasks/task_dhcp_arp.c
 C_SOURCES += Application/Tasks/task_snmp.c
 C_SOURCES += Application/Tasks/task_telnet.c
+C_SOURCES += Application/Tasks/task_http.c
 C_SOURCES += Application/Tasks/task_serial_cli.c
 C_SOURCES += Application/Tasks/task_ethernet.c
 C_SOURCES += Application/Tasks/task_monitor.c

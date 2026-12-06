@@ -34,6 +34,10 @@
 - `radio diag`
 - `test tx <count>` where `<count>` is `1..1000`
 - `TX_test <seconds>` legacy alias where `<seconds>` is `1..120`
+- `ping <ip> [count]` sends ICMP echo requests over the radio (default `3`, max `1000`, one per second, 5 s timeout each). Press Ctrl+C to stop. Prints a reply line per answer and a loss summary.
+  - Needs the radio on and linked. The destination must be a radio destination: on a master an address in the radio IP pool of a connected client, on a client an address outside its own DHCP range (default route active when outside the subnet).
+  - Requests use the modem IP as source, so the far end must be able to route replies back to it. Replies are consumed by the modem and never forwarded to the LAN.
+  - Serial and telnet only (not available in the web UI).
 
 `test tx` and `TX_test` now run a real queue-based RF test path and report:
 - requested frames

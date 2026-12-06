@@ -62,6 +62,7 @@ static int  Eth_ReceiveFrame(uint16_t *flen_out);
 static void IPv4_to_radio(uint8_t *eth_frame, int size);
 static void IPv4_from_radio(uint8_t *eth_frame, int size);
 static uint8_t lookfor_client_ID_from_IP(uint32_t ip_addr);
+static int  Eth_RouteToRadio(uint32_t dest_IP_addr, uint8_t *client_ID);
 static uint32_t IP_CharToInt(const uint8_t *ip_bytes);
 static HAL_StatusTypeDef ConfigureRawSocket(void);
 static HAL_StatusTypeDef ConfigureFddSocket(void);
@@ -300,6 +301,143 @@ int Eth_SendRawFrame(const uint8_t *frame, uint16_t len)
     return -1;
 }
 
+/**
+ * @brief Decide whether a datagram for dest_IP_addr leaves through the radio.
+ * @param client_ID Receives the radio client address to use when 1 is returned
+ * @retval 1 = send over radio, 0 = not a radio destination
+ * @note  Same rules the LAN->radio path always used (master: radio IP pool lookup;
+ *        client: everything outside its own DHCP range goes to the master).
+ */
+static int Eth_RouteToRadio(uint32_t dest_IP_addr, uint8_t *client_ID)
+{
+    int radio_tx_need = 0;
+
+    if (is_TDMA_master && dest_IP_addr != LAN_conf_applied.LAN_modem_IP) {
+        if (dest_IP_addr >= CONF_radio_IP_start &&
+            dest_IP_addr < (CONF_radio_IP_start + CONF_radio_IP_size)) {
+            uint8_t id = lookfor_client_ID_from_IP(dest_IP_addr);
+            if (id < ETH_LOOKUP_NOT_FOUND) { *client_ID = id; radio_tx_need = 1; }
+        }
+    }
+    if (!is_TDMA_master && dest_IP_addr != LAN_conf_applied.LAN_modem_IP) {
+        int in_subnet = (dest_IP_addr & LAN_conf_applied.LAN_subnet_mask) ==
+                        (LAN_conf_applied.LAN_modem_IP & LAN_conf_applied.LAN_subnet_mask);
+        int in_client = (dest_IP_addr >= LAN_conf_applied.DHCP_range_start) &&
+                        (dest_IP_addr < (LAN_conf_applied.DHCP_range_start +
+                                         LAN_conf_applied.DHCP_range_size));
+        /* inside subnet but outside our own range -> to master */
+        if (in_subnet && !in_client) {
+            *client_ID = my_radio_client_ID;
+            radio_tx_need = 1;
+        }
+        /* outside subnet and default route active -> to master */
+        if (!in_subnet && LAN_conf_applied.LAN_def_route_activ == 1) {
+            *client_ID = my_radio_client_ID;
+            radio_tx_need = 1;
+        }
+    }
+    return radio_tx_need;
+}
+
+/* ---- ICMP echo ("ping" CLI command) ---------------------------------------------
+ * The request is built here and pushed to the radio; the matching echo reply comes back
+ * through IPv4_from_radio(), which stores it for the CLI instead of bridging it to the LAN
+ * (the reply is addressed to the modem itself). */
+#define PING_PAYLOAD_LEN  32U
+
+static volatile struct {
+    uint32_t  src;        /* reply source address */
+    uint16_t  id, seq;
+    uint8_t   ttl;
+    volatile uint8_t got; /* 1 = a reply for (id, seq) is stored */
+    TickType_t rx_tick;
+} ping_rx;
+static TickType_t ping_tx_tick;
+static uint16_t ping_want_id, ping_want_seq;
+
+static uint16_t Eth_InetChecksum(const uint8_t *d, uint16_t len)
+{
+    uint32_t sum = 0;
+    for (uint16_t i = 0; i + 1U < len; i += 2U) sum += (uint32_t)((d[i] << 8) | d[i + 1U]);
+    if (len & 1U) sum += (uint32_t)(d[len - 1U] << 8);
+    while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+/**
+ * @brief Send one ICMP echo request over the radio (called from the CLI task)
+ * @retval 0 sent, -1 radio link down or no radio route to dst, -2 radio TX queue refused it
+ */
+int Eth_PingSend(uint32_t dst_ip, uint16_t id, uint16_t seq)
+{
+    uint8_t pkt[20 + 8 + PING_PAYLOAD_LEN];
+    uint8_t client_ID = 0;
+    uint32_t src_ip = LAN_conf_applied.LAN_modem_IP;
+    uint16_t ck;
+
+    if (my_client_radio_connexion_state != 2 || !Eth_RouteToRadio(dst_ip, &client_ID)) return -1;
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x45;
+    pkt[2] = (uint8_t)(sizeof(pkt) >> 8);  pkt[3] = (uint8_t)sizeof(pkt);
+    pkt[4] = (uint8_t)(seq >> 8);          pkt[5] = (uint8_t)seq;     /* IP id */
+    pkt[6] = 0x40;                                                     /* DF */
+    pkt[8] = 64;                                                       /* TTL */
+    pkt[9] = 1;                                                        /* ICMP */
+    for (int i = 0; i < 4; i++) {
+        pkt[12 + i] = (uint8_t)(src_ip >> (24 - 8 * i));
+        pkt[16 + i] = (uint8_t)(dst_ip >> (24 - 8 * i));
+    }
+    ck = Eth_InetChecksum(pkt, 20);
+    pkt[10] = (uint8_t)(ck >> 8);  pkt[11] = (uint8_t)ck;
+
+    pkt[20] = 8;                                                       /* echo request */
+    pkt[24] = (uint8_t)(id >> 8);  pkt[25] = (uint8_t)id;
+    pkt[26] = (uint8_t)(seq >> 8); pkt[27] = (uint8_t)seq;
+    for (uint16_t i = 0; i < PING_PAYLOAD_LEN; i++) pkt[28 + i] = (uint8_t)('a' + (i % 23U));
+    ck = Eth_InetChecksum(pkt + 20, 8 + PING_PAYLOAD_LEN);
+    pkt[22] = (uint8_t)(ck >> 8);  pkt[23] = (uint8_t)ck;
+
+    ping_want_id = id;
+    ping_want_seq = seq;
+    ping_rx.got = 0;
+    ping_tx_tick = xTaskGetTickCount();
+    return Radio_SegmentAndPush(pkt, (int)sizeof(pkt), client_ID, 0x02) ? 0 : -2;
+}
+
+/**
+ * @brief Fetch the reply to the last request, if it has arrived
+ * @retval 1 reply present (outputs filled), 0 not yet
+ */
+int Eth_PingGetReply(uint32_t *src_ip, uint8_t *ttl, uint32_t *rtt_ms)
+{
+    if (!ping_rx.got) return 0;
+    *src_ip = ping_rx.src;
+    *ttl = ping_rx.ttl;
+    *rtt_ms = (uint32_t)(ping_rx.rx_tick - ping_tx_tick) * 1000U / configTICK_RATE_HZ;
+    ping_rx.got = 0;
+    return 1;
+}
+
+/* Echo reply addressed to the modem: keep it for the CLI. @retval 1 consumed */
+static int Eth_PingRxReply(const uint8_t *ip, int ip_len)
+{
+    uint16_t ihl = (uint16_t)((ip[0] & 0x0F) * 4);
+    const uint8_t *icmp = ip + ihl;
+
+    if (ip[9] != 1 || ihl < 20 || ip_len < (int)ihl + 8) return 0;
+    if (IP_CharToInt(ip + 16) != LAN_conf_applied.LAN_modem_IP) return 0;
+    if (icmp[0] != 0 || icmp[1] != 0) return 0;                       /* echo reply only */
+    if ((uint16_t)((icmp[4] << 8) | icmp[5]) == ping_want_id &&
+        (uint16_t)((icmp[6] << 8) | icmp[7]) == ping_want_seq) {
+        ping_rx.src = IP_CharToInt(ip + 12);
+        ping_rx.ttl = ip[8];
+        ping_rx.rx_tick = xTaskGetTickCount();
+        ping_rx.got = 1;
+    }
+    return 1;                                                          /* never bridged to the LAN */
+}
+
 /* ---- Routing (port of Eth_IPv4.cpp) -------------------------------------------- */
 
 /**
@@ -337,30 +475,7 @@ static void IPv4_to_radio(uint8_t *eth_frame, int size)
     /* Only frames addressed to our MAC (no broadcast / multicast) are bridged */
     if (memcmp(eth_frame, CONF_modem_MAC, 6) != 0) return;
 
-    if (is_TDMA_master && dest_IP_addr != LAN_conf_applied.LAN_modem_IP) {
-        if (dest_IP_addr >= CONF_radio_IP_start &&
-            dest_IP_addr < (CONF_radio_IP_start + CONF_radio_IP_size)) {
-            loc_client_ID = lookfor_client_ID_from_IP(dest_IP_addr);
-            if (loc_client_ID < ETH_LOOKUP_NOT_FOUND) radio_tx_need = 1;
-        }
-    }
-    if (!is_TDMA_master && dest_IP_addr != LAN_conf_applied.LAN_modem_IP) {
-        int in_subnet = (dest_IP_addr & LAN_conf_applied.LAN_subnet_mask) ==
-                        (LAN_conf_applied.LAN_modem_IP & LAN_conf_applied.LAN_subnet_mask);
-        int in_client = (dest_IP_addr >= LAN_conf_applied.DHCP_range_start) &&
-                        (dest_IP_addr < (LAN_conf_applied.DHCP_range_start +
-                                         LAN_conf_applied.DHCP_range_size));
-        /* inside subnet but outside our own range -> to master */
-        if (in_subnet && !in_client) {
-            loc_client_ID = my_radio_client_ID;
-            radio_tx_need = 1;
-        }
-        /* outside subnet and default route active -> to master */
-        if (!in_subnet && LAN_conf_applied.LAN_def_route_activ == 1) {
-            loc_client_ID = my_radio_client_ID;
-            radio_tx_need = 1;
-        }
-    }
+    radio_tx_need = Eth_RouteToRadio(dest_IP_addr, &loc_client_ID);
 
     if (radio_tx_need && my_client_radio_connexion_state == 2) {
         /* 0x02 = IPv4 access protocol; the radio side only needs the IP datagram */
@@ -392,6 +507,8 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size)
         tx_error_count++;
         return;
     }
+
+    if (Eth_PingRxReply(eth_frame + 14, local_size)) return;
 
     if (is_TDMA_master) {
         int in_subnet = (dest_IP_addr & LAN_conf_applied.LAN_subnet_mask) ==

@@ -26,7 +26,7 @@ extern "C" {
 #include "stm32l4xx_hal.h"
 
 /* Exported constants --------------------------------------------------------*/
-#define SERIAL_CLI_TASK_STACK_SIZE    (512)
+#define SERIAL_CLI_TASK_STACK_SIZE    (384)
 #define SERIAL_CLI_TASK_PRIORITY      (1)  /* Higher priority than Telnet */
 
 #define SERIAL_CLI_RX_BUFFER_SIZE     (128)

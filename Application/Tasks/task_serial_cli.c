@@ -85,6 +85,18 @@ static int rx_ring_get(uint8_t *out)
     return 1;
 }
 
+/* Ctrl+C poll for long-running commands (ping): drains pending input, 1 if a Ctrl+C was seen. */
+static int SerialCLI_CancelPoll(void *user_data)
+{
+    uint8_t c;
+    int hit = 0;
+    (void)user_data;
+    while (rx_ring_get(&c)) {
+        if (c == 0x03) hit = 1;
+    }
+    return hit;
+}
+
 static CLIWatchMode_t CLI_ParseWatchCommand(const char *cmd_line) {
     /* Exact-match parser keeps watch mode explicit and avoids surprising aliases. */
     if (strcmp(cmd_line, "status watch") == 0) {
@@ -125,6 +137,7 @@ int SerialCLI_Init(UART_HandleTypeDef *huart) {
     
     /* Initialize CLI context */
     CLI_Init(&cli_ctx, SerialCLI_OutputFunc, NULL, response_buffer, sizeof(response_buffer));
+    cli_ctx.cancel_poll = SerialCLI_CancelPoll;
     
     return 0;
 }
