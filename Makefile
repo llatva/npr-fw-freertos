@@ -8,9 +8,12 @@ TARGET = NPR70_FreeRTOS
 DEBUG = 1
 OPT = -Og
 BUILD_DIR = build
-APP_BASE_ADDR ?= 0x08002000
-APP_REGION_SIZE_BYTES := 249856
-BOOTLOADER_BIN ?= bootloader/bootloader.bin
+APP_BASE_ADDR ?= 0x08000000
+APP_REGION_SIZE_BYTES := 258048
+# Bring-up stage 0..4 (see Core/Src/main.c); 4 = full firmware. Use `make rebuild BRINGUP_STAGE=n`.
+BRINGUP_STAGE ?= 4
+# Debug aid: `make rebuild IWDG=0` never starts the hardware watchdog (find what stalls vs. what resets)
+IWDG ?= 1
 
 C_SOURCES = Core/Src/main.c
 C_SOURCES += Core/Src/system_stm32l4xx.c
@@ -76,7 +79,6 @@ CC = $(PREFIX)gcc
 AS = $(PREFIX)gcc -x assembler-with-cpp
 CP = $(PREFIX)objcopy
 SZ = $(PREFIX)size
-DFU_UTIL = dfu-util
 ST_FLASH = st-flash
 ST_FLASH_FLAGS ?= --connect-under-reset --reset
 HEX = $(CP) -O ihex
@@ -88,7 +90,11 @@ FLOAT-ABI = -mfloat-abi=hard
 MCU = $(CPU) -mthumb $(FPU) $(FLOAT-ABI)
 
 C_DEFS = -DUSE_HAL_DRIVER -DSTM32L432xx -DARM_MATH_CM4
-C_DEFS += -DUSER_VECT_TAB_ADDRESS -DVECT_TAB_OFFSET=0x00002000U
+C_DEFS += -DBRINGUP_STAGE=$(BRINGUP_STAGE)
+ifeq ($(IWDG),0)
+C_DEFS += -DDISABLE_IWDG
+endif
+C_DEFS += -DUSER_VECT_TAB_ADDRESS -DVECT_TAB_OFFSET=0x00000000U
 
 C_INCLUDES = -ICore/Inc
 C_INCLUDES += -IApplication/Common
@@ -118,17 +124,14 @@ LDFLAGS = $(MCU) -specs=nano.specs -T$(LDSCRIPT) $(LIBS) -Wl,-Map=$(BUILD_DIR)/$
 
 all: build
 
-.PHONY: help build clean rebuild report flash flash-app-stlink flash-bootloader dfu-flash bootloader
+.PHONY: help build clean rebuild report flash flash-app-stlink
 
 help:
 	@printf "Usage:\n"
 	@printf "  make               Show this help\n"
 	@printf "  make build         Build app ELF/HEX/BIN and print memory report\n"
 	@printf "  make rebuild       Clean then build app\n"
-	@printf "  make bootloader    Build standalone DFU handoff bootloader\n"
-	@printf "  make flash-bootloader  Flash bootloader at 0x08000000 (st-flash)\n"
 	@printf "  make flash-app-stlink  Flash app BIN at $(APP_BASE_ADDR) (st-flash)\n"
-	@printf "  make dfu-flash     Flash app BIN with dfu-util to $(APP_BASE_ADDR)\n"
 	@printf "  make flash         Alias of flash-app-stlink\n"
 	@printf "  make clean         Remove build artifacts\n"
 
@@ -189,29 +192,15 @@ $(BUILD_DIR)/%.bin: $(BUILD_DIR)/%.elf
 
 clean:
 	-rm -fR $(BUILD_DIR)
-	-$(MAKE) -C bootloader clean
 
 build: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex $(BUILD_DIR)/$(TARGET).bin report
 
 rebuild: clean build
 
-bootloader:
-	$(MAKE) -C bootloader
-
 flash-app-stlink: build
 	$(ST_FLASH) $(ST_FLASH_FLAGS) write $(BUILD_DIR)/$(TARGET).bin $(APP_BASE_ADDR)
 
 flash: flash-app-stlink
-
-flash-bootloader: bootloader
-	@if [ ! -f "$(BOOTLOADER_BIN)" ]; then \
-		echo "Bootloader image not found at $(BOOTLOADER_BIN)"; \
-		exit 1; \
-	fi
-	$(ST_FLASH) $(ST_FLASH_FLAGS) write $(BOOTLOADER_BIN) 0x08000000
-
-dfu-flash: $(BUILD_DIR)/$(TARGET).bin
-	$(DFU_UTIL) -d 0483:df11 -a 0 -s $(APP_BASE_ADDR):leave -D $(BUILD_DIR)/$(TARGET).bin
 
 -include $(wildcard $(BUILD_DIR)/*.d)
 

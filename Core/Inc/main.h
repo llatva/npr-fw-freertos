@@ -59,6 +59,9 @@ extern "C" {
 #define EVENT_TDMA_MASTER           (1 << 5)
 #define EVENT_TDMA_CONNECTED        (1 << 6)
 
+/* Console output (printf path) shared by all tasks; see syscalls.c */
+void Console_Write(const uint8_t *data, uint32_t len);
+
 /* Hardware Pin Definitions for STM32L432KC */
 /* SPI1 - SI4463 Radio */
 #define SI4463_SPI                  SPI1

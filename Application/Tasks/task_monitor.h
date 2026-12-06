@@ -23,7 +23,7 @@ extern "C" {
 #include <stdint.h>
 
 /* Exported constants --------------------------------------------------------*/
-#define MONITOR_TASK_STACK_SIZE    (128)  /* 128 words = 512 bytes */
+#define MONITOR_TASK_STACK_SIZE    (224)  /* words; printf of the stack report needs headroom */
 #define MONITOR_TASK_PRIORITY      (1)    /* Lowest priority */
 #define MONITOR_CHECK_PERIOD_MS    (30000) /* 30 seconds */
 

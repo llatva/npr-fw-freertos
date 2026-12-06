@@ -24,6 +24,7 @@ static MonitorStats_t stats = {0};
 
 /* Low-heap warning threshold in bytes. */
 #define MONITOR_LOW_HEAP_THRESHOLD_BYTES 1024U
+#define MONITOR_LOW_STACK_WORDS          24U
 
 /* Private function prototypes -----------------------------------------------*/
 static void CheckStackUsage(void);
@@ -84,17 +85,36 @@ void vMonitorTask(void *argument)
  */
 static void CheckStackUsage(void)
 {
-    UBaseType_t stack_free;
-    
-    /* Check this task's stack */
-    stack_free = uxTaskGetStackHighWaterMark(NULL);
-    
+    /* Snapshot buffer lives in SRAM2 so the (small) monitor stack and heap are not charged. */
+    static TaskStatus_t task_stats[16] __attribute__((section(".sram2")));
+    static uint8_t reported_once = 0;
+    UBaseType_t stack_free = uxTaskGetStackHighWaterMark(NULL);
+    UBaseType_t count = uxTaskGetNumberOfTasks();
+    uint8_t low = 0;
+
     if (stats.min_stack_free == 0 || stack_free < stats.min_stack_free) {
         stats.min_stack_free = stack_free;
     }
-    
-    /* Optional: Check other tasks' stack usage */
-    /* This can be extended to iterate through all tasks if needed */
+    if (count > 16U) {
+        count = 16U;
+    }
+    count = uxTaskGetSystemState(task_stats, count, NULL);
+
+    /* Warn when any task has come within 24 words (96 bytes) of overflowing */
+    for (UBaseType_t i = 0; i < count; i++) {
+        if (task_stats[i].usStackHighWaterMark < MONITOR_LOW_STACK_WORDS) {
+            low = 1;
+        }
+    }
+    if (low || !reported_once) {
+        reported_once = 1;
+        printf("[Monitor] heap free=%u min=%u; stack words free:",
+               (unsigned int)xPortGetFreeHeapSize(), (unsigned int)xPortGetMinimumEverFreeHeapSize());
+        for (UBaseType_t i = 0; i < count; i++) {
+            printf(" %s=%u", task_stats[i].pcTaskName, (unsigned int)task_stats[i].usStackHighWaterMark);
+        }
+        printf("%s\r\n", low ? "  <-- LOW STACK" : "");
+    }
 }
 
 /**

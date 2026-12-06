@@ -57,11 +57,9 @@ Legend:
 
 - show static (mbed help): Parity via alias (`display static` -> `show buffers`)
 
-### Security-Sensitive Commands
+### Removed Commands
 
-- dfu:
-  - Intentional divergence: FreeRTOS supports DFU only on local serial context.
-  - This is a security hardening improvement and should be kept.
+- dfu: removed (the MCU sits behind a CH340 serial bridge, so ROM DFU is unreachable). Flash via ST-LINK.
 
 ## Remaining Gap (Pending)
 
@@ -75,5 +73,5 @@ Potential follow-up:
 
 ## Notes on Intentional Divergence
 
-- DFU restricted to local serial only is a deliberate security improvement and should remain out of telnet scope.
+- The mbed `dfu` command is intentionally not ported (no USB DFU path on this hardware).
 - Additional FreeRTOS-native diagnostics (show tasks, show memory, show buffers) are improvements and not regressions.

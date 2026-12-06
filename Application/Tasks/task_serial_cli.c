@@ -17,6 +17,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "task_serial_cli.h"
 #include "cli_commands.h"
+#include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
@@ -105,7 +106,7 @@ static void SerialCLI_OutputFunc(const uint8_t *data, uint16_t len, void *user_d
  */
 static void SerialCLI_OutputFunc(const uint8_t *data, uint16_t len, void *user_data) {
     if (phuart != NULL && data != NULL && len > 0) {
-        HAL_UART_Transmit(phuart, (uint8_t *)data, len, 1000);
+        Console_Write((uint8_t *)data, len);
         stats.chars_sent += len;
     }
 }
@@ -123,7 +124,7 @@ int SerialCLI_Init(UART_HandleTypeDef *huart) {
     memset(&stats, 0, sizeof(stats));
     
     /* Initialize CLI context */
-    CLI_Init(&cli_ctx, SerialCLI_OutputFunc, NULL, 1, response_buffer, sizeof(response_buffer));
+    CLI_Init(&cli_ctx, SerialCLI_OutputFunc, NULL, response_buffer, sizeof(response_buffer));
     
     return 0;
 }
@@ -174,7 +175,7 @@ void vSerialCLITask(void *argument) {
                 if (rx_char == 0x03) {
                     watch_mode = CLI_WATCH_NONE;
                     const char *msg = "\r\nWatch stopped.\r\n";
-                    HAL_UART_Transmit(phuart, (uint8_t *)msg, strlen(msg), 100);
+                    Console_Write((uint8_t *)msg, strlen(msg));
                     stats.chars_sent += strlen(msg);
                     CLI_SendPrompt(&cli_ctx);
                 }
@@ -187,7 +188,7 @@ void vSerialCLITask(void *argument) {
                 if (cmd_pos < (CLI_MAX_LINE_LEN - 1)) {
                     cmd_line[cmd_pos++] = rx_char;
                     /* Echo back */
-                    HAL_UART_Transmit(phuart, &rx_char, 1, 100);
+                    Console_Write(&rx_char, 1);
                     stats.chars_sent++;
                 }
             }
@@ -197,7 +198,7 @@ void vSerialCLITask(void *argument) {
                     cmd_pos--;
                     /* Send backspace sequence: BS, space, BS */
                     const uint8_t bs_seq[] = {0x08, 0x20, 0x08};
-                    HAL_UART_Transmit(phuart, (uint8_t *)bs_seq, 3, 100);
+                    Console_Write((uint8_t *)bs_seq, 3);
                     stats.chars_sent += 3;
                 }
             }
@@ -205,7 +206,7 @@ void vSerialCLITask(void *argument) {
             else if (rx_char == 0x0D || rx_char == 0x0A) {
                 /* Echo CR+LF */
                 const uint8_t crlf[] = {0x0D, 0x0A};
-                HAL_UART_Transmit(phuart, (uint8_t *)crlf, 2, 100);
+                Console_Write((uint8_t *)crlf, 2);
                 stats.chars_sent += 2;
                 
                 /* Null-terminate command */
@@ -221,7 +222,7 @@ void vSerialCLITask(void *argument) {
                                             "Entering %s watch mode. Press Ctrl+C to stop.\r\n",
                                             watch_name);
                         if (wlen > 0) {
-                            HAL_UART_Transmit(phuart, response_buffer, (uint16_t)wlen, 100);
+                            Console_Write(response_buffer, (uint16_t)wlen);
                             stats.chars_sent += (uint32_t)wlen;
                         }
 
@@ -257,7 +258,7 @@ void vSerialCLITask(void *argument) {
             else if (rx_char == 0x03) {
                 cmd_pos = 0;
                 const char *msg = "^C\r\n";
-                HAL_UART_Transmit(phuart, (uint8_t *)msg, strlen(msg), 100);
+                Console_Write((uint8_t *)msg, strlen(msg));
                 stats.chars_sent += strlen(msg);
                 CLI_SendPrompt(&cli_ctx);
             }
@@ -265,7 +266,7 @@ void vSerialCLITask(void *argument) {
             else if (rx_char == 0x04) {
                 /* Just send newline and prompt */
                 const char *msg = "\r\n";
-                HAL_UART_Transmit(phuart, (uint8_t *)msg, strlen(msg), 100);
+                Console_Write((uint8_t *)msg, strlen(msg));
                 stats.chars_sent += strlen(msg);
                 CLI_SendPrompt(&cli_ctx);
                 cmd_pos = 0;

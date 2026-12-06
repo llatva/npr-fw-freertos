@@ -18,6 +18,9 @@
 /* TIM6 handle for HAL time base */
 TIM_HandleTypeDef htim6;
 
+volatile uint32_t g_noinit_uptime_ms __attribute__((section(".noinit")));
+volatile uint32_t g_noinit_magic __attribute__((section(".noinit")));
+
 /**
   * @brief  This function configures TIM6 as a time base source.
   *         The time source is configured to have 1ms time base with a dedicated
@@ -120,7 +123,8 @@ void HAL_ResumeTick(void)
   * @param  None
   * @retval None
   */
-void TIM6_DAC_IRQHandler(void)
+/* Entered from the TIM6_DAC_IRQHandler trampoline in stm32l4xx_it.c (stall detector) */
+void TIM6_HalTickIRQ(void)
 {
   HAL_TIM_IRQHandler(&htim6);
 }
@@ -140,6 +144,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   {
     /* HAL time base tick (1ms) */
     HAL_IncTick();
+    /* Uptime breadcrumb in .noinit RAM (survives a watchdog reset): lets the next boot report how long this run lasted so the next boot can report how
+     * long this run lasted (distinguishes a ~0.5 s watchdog from a 4 s one or a hard freeze). */
+    if ((HAL_GetTick() % 20U) == 0U) {
+      g_noinit_uptime_ms = HAL_GetTick();
+      g_noinit_magic = 0xB007C0DEU;
+    }
   }
   else if (htim->Instance == TIM2)
   {

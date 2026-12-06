@@ -213,10 +213,11 @@ static void ProcessTelnetConnection(void) {
 
                 if (watch_mode != CLI_WATCH_NONE) {
                     if (c == 0x03) {
-                        const char *msg = "^C\r\nWatch stopped.\r\nready> ";
+                        const char *msg = "^C\r\nWatch stopped.\r\n";
                         watch_mode = CLI_WATCH_NONE;
                         cmd_pos = 0;
                         W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)msg, strlen(msg));
+                        CLI_SendPrompt(&cli_ctx);
                     }
                     /* While watch is active, consume input bytes until Ctrl+C to avoid command interleaving. */
                     continue;
@@ -293,8 +294,9 @@ static void ProcessTelnetConnection(void) {
                 /* Handle Ctrl+C */
                 else if (c == 0x03) {
                     cmd_pos = 0;
-                    const char *msg = "^C\r\nready> ";
+                    const char *msg = "^C\r\n";
                     W5500_SendData(pw5500, W5500_SOCK_TELNET, (uint8_t *)msg, strlen(msg));
+                    CLI_SendPrompt(&cli_ctx);
                     echo_pos = 0;
                 }
             }
@@ -321,7 +323,7 @@ int TelnetTask_Init(W5500_Context_t *w5500_ctx) {
     memset(&stats, 0, sizeof(stats));
     
     /* Initialize CLI context */
-    CLI_Init(&cli_ctx, Telnet_OutputFunc, NULL, 0, response_buffer, sizeof(response_buffer));
+    CLI_Init(&cli_ctx, Telnet_OutputFunc, NULL, response_buffer, sizeof(response_buffer));
     
     /* Initialize state */
     telnet_state = TELNET_STATE_CLOSED;

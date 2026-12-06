@@ -18,6 +18,7 @@
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "queue.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,8 +27,6 @@
 #define CMD_RESULT_NORMAL  0
 #define CMD_RESULT_EXIT    1
 #define CMD_RESULT_REBOOT  2
-
-#define SYS_DFU_ROM_BASE_ADDR 0x1FFF0000U
 
 /* Bitmask describing runtime side effects required after a successful set command. */
 #define CLI_SET_APPLY_NONE                     0x0000U
@@ -38,51 +37,11 @@
 #define CLI_SET_APPLY_RADIO_RECONFIG_REQUIRED  0x0010U
 
 /* Private function prototypes -----------------------------------------------*/
-static void CLI_EnterSystemDFU(void);
 static void CLI_AppendText(char *buffer, uint16_t buffer_size, int *len, const char *text);
 static void CLI_ApplySetSideEffects(uint32_t flags, char *buffer, uint16_t buffer_size, int *len);
 static int CLI_RunNullFrameTxTest(uint16_t frame_count, uint16_t *queued, uint16_t *dropped);
 
 /* Private functions ---------------------------------------------------------*/
-
-/**
- * @brief Jump to STM32 system memory ROM DFU bootloader
- */
-static void CLI_EnterSystemDFU(void) {
-    typedef void (*BootJump_t)(void);
-    uint32_t jump_addr = *(__IO uint32_t *)(SYS_DFU_ROM_BASE_ADDR + 4U);
-    BootJump_t jump_to_boot = (BootJump_t)jump_addr;
-
-    __disable_irq();
-
-    /* Stop SysTick before leaving the application context. */
-    SysTick->CTRL = 0U;
-    SysTick->LOAD = 0U;
-    SysTick->VAL = 0U;
-
-    /* Disable and clear all NVIC interrupts. */
-    for (uint32_t i = 0; i < 8U; i++) {
-        NVIC->ICER[i] = 0xFFFFFFFFU;
-        NVIC->ICPR[i] = 0xFFFFFFFFU;
-    }
-
-    HAL_RCC_DeInit();
-    HAL_DeInit();
-
-    __HAL_RCC_SYSCFG_CLK_ENABLE();
-    __HAL_SYSCFG_REMAPMEMORY_SYSTEMFLASH();
-
-    SCB->VTOR = SYS_DFU_ROM_BASE_ADDR;
-    __set_MSP(*(__IO uint32_t *)SYS_DFU_ROM_BASE_ADDR);
-    __DSB();
-    __ISB();
-
-    jump_to_boot();
-
-    while (1) {
-        /* Should never return. */
-    }
-}
 
 static void CLI_AppendText(char *buffer, uint16_t buffer_size, int *len, const char *text) {
     int written;
@@ -182,11 +141,10 @@ static int CLI_RunNullFrameTxTest(uint16_t frame_count, uint16_t *queued, uint16
  * @brief Initialize CLI context
  */
 void CLI_Init(CLI_Context_t *ctx, CLI_OutputFunc_t output_func, 
-              void *user_data, uint8_t allow_dfu_command,
+              void *user_data,
               uint8_t *response_buffer, uint16_t buffer_size) {
     ctx->output_func = output_func;
     ctx->user_data = user_data;
-    ctx->allow_dfu_command = allow_dfu_command;
     ctx->response_buffer = response_buffer;
     ctx->response_size = buffer_size;
 }
@@ -198,9 +156,10 @@ void CLI_SendWelcome(CLI_Context_t *ctx) {
     const char *welcome = 
         "\r\n"
         "===============================================================\r\n"
-        "  NPR-70 / TACNPR modem, " FW_VERSION "\r\n"
+        "  NPR-70 / TACNPR modem\r\n"
+        "  Firmware: " FW_VERSION "\r\n"
         "  Original fw by Guillaume F4HDK, FreeRTOS port by Lasse OH3HZB\r\n"
-        "  Type 'help' for commands\r\n"
+        "  Type 'help' for help\r\n"
         "===============================================================\r\n";
     
     if (ctx->output_func) {
@@ -212,9 +171,21 @@ void CLI_SendWelcome(CLI_Context_t *ctx) {
  * @brief Send prompt
  */
 void CLI_SendPrompt(CLI_Context_t *ctx) {
-    const char *prompt = "ready> ";
-    if (ctx->output_func) {
-        ctx->output_func((const uint8_t *)prompt, strlen(prompt), ctx->user_data);
+    /* <empty line>
+     * NPR STATUS: mode=..., f=..., radio=..., RF_power=.., modulation=... Type 'help' to see help.
+     * CLI@CALLSIGN>                                                                              */
+    char prompt[176];
+    const char *call = (CONF_radio_my_callsign[2] != 0) ? CONF_radio_my_callsign + 2 : "-";
+    int n = snprintf(prompt, sizeof(prompt),
+                     "\r\nNPR STATUS: mode=%s, f=%u.%03u, radio=%s, RF_power=%u, modulation=%u. "
+                     "Type 'help' to see help.\r\nCLI@%.15s> ",
+                     is_TDMA_master ? "master" : "client",
+                     (unsigned)(420 + (CONF_frequency_HD / 1000)), (unsigned)(CONF_frequency_HD % 1000),
+                     CONF_radio.state_ON_OFF ? "on" : "off",
+                     (unsigned)CONF_radio_PA_PWR, (unsigned)CONF_radio.modulation, call);
+    if (n > (int)sizeof(prompt) - 1) { n = (int)sizeof(prompt) - 1; }
+    if (ctx->output_func && n > 0) {
+        ctx->output_func((const uint8_t *)prompt, (uint16_t)n, ctx->user_data);
     }
 }
 
@@ -233,52 +204,67 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
     
     /* Command: help */
     if (strcmp(cmd_str, "help") == 0 || strcmp(cmd_str, "?") == 0 || strcmp(cmd_str, "apua") == 0) {
-        len = snprintf((char *)tx_data, ctx->response_size,
-                       "Available commands:\r\n"
-                       "  help, ?, apua     - Show this help\r\n"
-                       "  version           - Show firmware version\r\n"
-                       "  status            - Show detailed modem status\r\n"
-                       "  status watch      - Stream status each second (Ctrl+C to stop)\r\n"
-                       "  who               - Show detailed client table\r\n"
-                       "  who watch         - Stream client table each second (Ctrl+C to stop)\r\n"
-                       "  show config       - Display configuration\r\n"
-                       "  show tasks        - Display FreeRTOS tasks\r\n"
-                       "  show memory       - Display memory usage\r\n"
-                       "  show buffers      - Display reassembly buffers\r\n"
-                       "  display static    - Legacy alias for show buffers\r\n"
-                       "  show dhcp         - Display DHCP/ARP entries\r\n"
-                       "  radio on/off      - Enable/disable radio\r\n"
-                       "  radio diag        - Show radio diagnostics\r\n"
-                       "  test tx <count>   - Send N test packets (1-1000)\r\n"
-                       "  TX_test <seconds> - Legacy alias for RF TX test\r\n"
-                       "  save              - Save configuration to flash\r\n"
-                       "  set <param> <val> - Set parameter (see below)\r\n"
-                       "  reset_to_default  - Factory reset (restore defaults)\r\n"
-                       "%s"
-                       "  reboot            - Restart the modem\r\n"
-                       "  exit, logout      - Close connection\r\n\r\n"
-                       "Set parameters:\r\n"
-                       "  callsign, is_master, network_id, frequency\r\n"
-                       "  modulation, freq_shift, RF_power\r\n"
-                       "  radio_on_at_start, master_FDD\r\n"
-                       "  telnet_active, telnet_routed\r\n"
-                       "  modem_IP, netmask, IP_begin\r\n"
-                       "  DHCP_active, DNS_active, def_route_active\r\n"
-                       "  DNS_value, def_route_val\r\n"
-                       "  master_IP_size, client_req_size, master_down_IP\r\n",
-                       ctx->allow_dfu_command ? "  dfu               - Enter STM32 ROM DFU mode\r\n" : "");
-        if (len < 0) {
-            len = 0;
+        /* Streamed in chunks straight from flash: the text is larger than the response buffer. */
+        if (ctx->output_func) {
+            static const char help_part0[] =
+                "Available commands:\r\n"
+                "  help, ?, apua     - Show this help\r\n"
+                "  version, ver      - Show firmware version\r\n"
+                "  uptime            - Show time since boot\r\n"
+                "  status            - Show detailed modem status\r\n"
+                "  status watch      - Stream status each second (Ctrl+C to stop)\r\n"
+                "  who               - Show detailed client table\r\n"
+                "  who watch         - Stream client table each second (Ctrl+C to stop)\r\n"
+                "  show config       - Display configuration\r\n";
+            ctx->output_func((const uint8_t *)help_part0, sizeof(help_part0) - 1U, ctx->user_data);
+            static const char help_part1[] =
+                "  show tasks        - Display FreeRTOS tasks\r\n"
+                "  show memory       - Display memory usage\r\n"
+                "  show buffers      - Display reassembly buffers\r\n"
+                "  display static    - Legacy alias for show buffers\r\n"
+                "  show dhcp         - Display DHCP/ARP entries\r\n"
+                "  radio on/off      - Enable/disable radio\r\n"
+                "  radio diag        - Show radio diagnostics\r\n"
+                "  test tx <count>   - Send N test packets (1-1000)\r\n";
+            ctx->output_func((const uint8_t *)help_part1, sizeof(help_part1) - 1U, ctx->user_data);
+            static const char help_part2[] =
+                "  TX_test <seconds> - Legacy alias for RF TX test\r\n"
+                "  save              - Save configuration to flash\r\n"
+                "  set <param> <val> - Set parameter (see below)\r\n"
+                "  reset_to_default  - Factory reset (restore defaults)\r\n"
+                "  reboot            - Restart the modem\r\n"
+                "  exit, logout      - Close connection\r\n\r\n"
+                "Set parameters:\r\n"
+                "  callsign, is_master, network_id, frequency\r\n";
+            ctx->output_func((const uint8_t *)help_part2, sizeof(help_part2) - 1U, ctx->user_data);
+            static const char help_part3[] =
+                "  modulation, freq_shift, RF_power\r\n"
+                "  radio_on_at_start, master_FDD\r\n"
+                "  telnet_active, telnet_routed\r\n"
+                "  modem_IP, netmask, IP_begin\r\n"
+                "  DHCP_active, DNS_active, def_route_active\r\n"
+                "  DNS_value, def_route_val\r\n"
+                "  master_IP_size, client_req_size, master_down_IP\r\n";
+            ctx->output_func((const uint8_t *)help_part3, sizeof(help_part3) - 1U, ctx->user_data);
         }
+        len = 0;
     }
     /* Command: version */
-    else if (strcmp(cmd_str, "version") == 0) {
+    else if (strcmp(cmd_str, "version") == 0 || strcmp(cmd_str, "ver") == 0) {
         snprintf((char *)tx_data, ctx->response_size, 
                  "NPR-70 FreeRTOS Port\r\n"
                  "Firmware: %s\r\n"
                  "Build: %s %s\r\n"
                  "FreeRTOS: v11.1.0 LTS\r\n",
                  FW_VERSION, __DATE__, __TIME__);
+        len = strlen((char *)tx_data);
+    }
+    /* Command: uptime */
+    else if (strcmp(cmd_str, "uptime") == 0) {
+        uint32_t up_s = xTaskGetTickCount() / configTICK_RATE_HZ;
+        snprintf((char *)tx_data, ctx->response_size, "Uptime: %lu d %02lu:%02lu:%02lu (%lu s)\r\n",
+                 (unsigned long)(up_s / 86400U), (unsigned long)((up_s / 3600U) % 24U),
+                 (unsigned long)((up_s / 60U) % 60U), (unsigned long)(up_s % 60U), (unsigned long)up_s);
         len = strlen((char *)tx_data);
     }
     /* Command: status */
@@ -499,39 +485,53 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             }
         }
         else if (strcmp(param1, "memory") == 0) {
-            MonitorStats_t monitor_stats;
-            size_t free_heap = xPortGetFreeHeapSize();
-            size_t min_heap = xPortGetMinimumEverFreeHeapSize();
-            MonitorTask_GetStats(&monitor_stats);
-            
+            /* Linker-provided region boundaries (see STM32L432KC.ld) */
+            extern uint32_t _estack, _ebss, __sram2_start, __sram2_end;
+            const uint32_t sram1_base = 0x20000000UL;
+            const uint32_t sram2_size = 16UL * 1024UL;
+            unsigned long heap_total = (unsigned long)configTOTAL_HEAP_SIZE;
+            unsigned long heap_free = (unsigned long)xPortGetFreeHeapSize();
+            unsigned long heap_min = (unsigned long)xPortGetMinimumEverFreeHeapSize();
+            unsigned long sram1_used = (unsigned long)((uint32_t)&_ebss - sram1_base);
+            unsigned long sram1_total = (unsigned long)((uint32_t)&_estack - sram1_base);
+            unsigned long sram2_used = (unsigned long)((uint32_t)&__sram2_end - (uint32_t)&__sram2_start);
+
             snprintf((char *)tx_data, ctx->response_size,
                      "Memory Usage:\r\n"
-                     "  Heap Free: %u bytes\r\n"
-                     "  Heap Min:  %u bytes\r\n"
-                     "  Mon Min:   %u bytes\r\n"
-                     "  LowHeapWarn: %u\r\n",
-                     (unsigned int)free_heap,
-                     (unsigned int)min_heap,
-                     (unsigned int)monitor_stats.min_heap_free,
-                     (unsigned int)monitor_stats.low_heap_warn_count);
+                     "  FreeRTOS heap: %lu used, %lu free of %lu bytes (lowest free ever: %lu)\r\n"
+                     "  SRAM1: %lu of %lu bytes static (incl. the heap); %lu left for the ISR stack\r\n"
+                     "  SRAM2: %lu of %lu bytes static\r\n"
+                     "  Task stacks: see 'show tasks' (free words per task)\r\n",
+                     heap_total - heap_free, heap_free, heap_total, heap_min,
+                     sram1_used, sram1_total, sram1_total - sram1_used,
+                     sram2_used, (unsigned long)sram2_size);
             len = strlen((char *)tx_data);
         }
         else if (strcmp(param1, "buffers") == 0 || strcmp(param1, "static") == 0) {
-            /* Keep legacy compatibility: display static maps to current buffer diagnostics. */
-            size_t free_heap = xPortGetFreeHeapSize();
-            len = snprintf((char *)tx_data, ctx->response_size, "Buffers (LID: ptr, last_used_ms):\r\n");
-            for (int i = 0; i < RADIO_ADDR_TABLE_SIZE && len < (ctx->response_size - 80); i++) {
-                void *ptr = (void *)ethernet_buffer[i];
-                uint32_t age = 0;
-                if (buffer_last_used_ms[i] != 0) {
-                    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-                    age = (now > buffer_last_used_ms[i]) ? (now - buffer_last_used_ms[i]) : 0;
+            /* Radio -> LAN packet reassembly buffers (one per client LID, allocated on demand) */
+            uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            unsigned buf_size = GetActiveEthernetPacketDataSize();
+            unsigned allocated = 0;
+
+            len = snprintf((char *)tx_data, ctx->response_size, "Reassembly buffers (%u bytes each):\r\n", buf_size);
+            for (int i = 0; i < RADIO_ADDR_TABLE_SIZE && len < ((int)ctx->response_size - 90); i++) {
+                if (ethernet_buffer[i] != NULL) {
+                    uint32_t last = buffer_last_used_ms[i];
+                    allocated++;
+                    len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                                    "  LID %d: allocated, idle %lu ms\r\n", i,
+                                    (unsigned long)((now >= last) ? (now - last) : 0U));
+                } else {
+                    len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                                    "  LID %d: not allocated\r\n", i);
                 }
-                len += snprintf((char *)tx_data + len, ctx->response_size - len,
-                                "  [%d] %p  age=%lu ms\r\n", i, ptr, (unsigned long)age);
             }
-            len += snprintf((char *)tx_data + len, ctx->response_size - len, 
-                           "Heap free: %u bytes\r\n", (unsigned int)free_heap);
+            len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                            "In use: %u of %d (%u bytes); idle ones are freed after 60 s\r\n"
+                            "Ethernet TX queue: %u of %d packets waiting\r\n",
+                            allocated, RADIO_ADDR_TABLE_SIZE, allocated * buf_size,
+                            xEthernetTxQueue ? (unsigned)uxQueueMessagesWaiting(xEthernetTxQueue) : 0U,
+                            ETHERNET_TX_QUEUE_SIZE_EXTERNAL);
         }
         else if (strcmp(param1, "dhcp") == 0 || strcmp(param1, "DHCP_ARP") == 0) {
             len = snprintf((char *)tx_data, ctx->response_size,
@@ -1207,31 +1207,6 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
         vTaskDelay(pdMS_TO_TICKS(100));
         return CMD_RESULT_REBOOT;
     }
-    /* Command: dfu */
-    else if (strcmp(cmd_str, "dfu") == 0) {
-        if (!ctx->allow_dfu_command) {
-            const char *msg = "DFU command is only available on local serial console.\r\n";
-            strcpy((char *)tx_data, msg);
-            len = strlen(msg);
-            if (ctx->output_func && len > 0) {
-                ctx->output_func(tx_data, len, ctx->user_data);
-            }
-            return CMD_RESULT_NORMAL;
-        }
-
-        const char *msg = "Entering STM32 ROM DFU mode...\r\n";
-        strcpy((char *)tx_data, msg);
-        len = strlen(msg);
-
-        /* Send response first so the user sees the mode switch reason. */
-        if (ctx->output_func && len > 0) {
-            ctx->output_func(tx_data, len, ctx->user_data);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(100));
-        CLI_EnterSystemDFU();
-        len = 0;
-    }
     /* Command: exit/logout */
     else if (strcmp(cmd_str, "exit") == 0 || strcmp(cmd_str, "logout") == 0) {
         const char *msg = "Goodbye!\r\n";
@@ -1260,6 +1235,11 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
         len = 0;
     }
     
+    /* snprintf returns the untruncated length: never send more than the buffer holds */
+    if (len >= (int)ctx->response_size) {
+        len = (int)ctx->response_size - 1;
+    }
+
     /* Send response if any */
     if (ctx->output_func && len > 0) {
         ctx->output_func(tx_data, len, ctx->user_data);

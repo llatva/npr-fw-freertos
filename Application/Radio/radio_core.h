@@ -43,6 +43,7 @@ extern "C" {
 
 /* Lifecycle ----------------------------------------------------------------*/
 void     Radio_CoreInit(void);               /* once, before scheduler: TIM2 CC setup, state reset   */
+void     Radio_PrintHwDiag(void);            /* SPI1/GPIO register dump for bring-up debugging */
 int      Radio_ConfigureAll(void);           /* reset + configure Si4463 (blocking, task context); 1=OK */
 void     Radio_On(int need_disconnect, int need_reconfigure, int verbose);
 void     Radio_Off(int need_disconnect);
@@ -73,6 +74,7 @@ typedef struct {
     uint32_t tx_fifo_dropped;    /* producer rejected (FIFO full)           */
     uint32_t irq_count;
     uint32_t cts_timeouts;
+    uint32_t last_cts_byte;      /* last byte read while polling CTS (0xFF = ready) */
     uint32_t tx_slot_skipped;    /* client slot not armed: computed too late */
 } RadioStats_t;
 extern volatile RadioStats_t radio_stats;

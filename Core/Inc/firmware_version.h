@@ -10,8 +10,8 @@
 
 /* Semantic version components: major.minor.subminor */
 #define FW_VERSION_MAJOR      1
-#define FW_VERSION_MINOR    11
-#define FW_VERSION_SUBMINOR 2
+#define FW_VERSION_MINOR    12
+#define FW_VERSION_SUBMINOR 3
 
 #define FW_VER_STR2(x) #x
 #define FW_VER_STR(x) FW_VER_STR2(x)
@@ -22,6 +22,6 @@
     "." FW_VER_STR(FW_VERSION_SUBMINOR)
 
 /* Product-facing firmware version string used by CLI/banner/SNMP outputs. */
-#define FW_VERSION "NPR-FreeRTOS-fw-" FW_VERSION_SEMVER
+#define FW_VERSION FW_VERSION_SEMVER " (FreeRTOS port)"
 
 #endif /* FIRMWARE_VERSION_H */

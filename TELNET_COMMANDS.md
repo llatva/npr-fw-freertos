@@ -2,18 +2,18 @@
 
 ## Connection
 - Port: TCP 23
-- Prompt: `ready>`
+- Prompt: an empty line, a status line (`NPR STATUS: mode=…, f=…, radio=…, RF_power=…, modulation=…`), then `CLI@CALLSIGN> ` (callsign shows `-` until set)
 - Idle timeout: 5 minutes
 
 ## Notes
 - Telnet and serial consoles share the same command parser.
-- `dfu` is intentionally disabled on telnet (serial console only).
 
 ## Commands
 
 ### Info and Monitoring
 - `help`, `?`, `apua`
-- `version`
+- `version` (alias `ver`)
+- `uptime`
 - `status`
 - `status watch` (refreshes every 1s, stop with Ctrl+C)
 - `who`
@@ -101,17 +101,17 @@ When relevant, successful `set` operations now also apply side effects immediate
 ```
 > set callsign STATION1
 Callsign set to STATION1
-ready> set network_id 5
+CLI@OH1CALL> set network_id 5
 Network ID set to 5
-ready> set frequency 437.000
+CLI@OH1CALL> set frequency 437.000
 Frequency set to 437.000 MHz
-ready> set is_master yes
+CLI@OH1CALL> set is_master yes
 Master mode enabled
-ready> radio on
+CLI@OH1CALL> radio on
 Radio is now ON.
-ready> save
+CLI@OH1CALL> save
 Configuration save not yet implemented.
-ready> 
+CLI@OH1CALL> 
 ```
 
 ### Monitoring
@@ -125,16 +125,16 @@ Modem Status:
   Telnet Sessions: 5
   Commands: 42
   Uptime: 3600 sec
-ready> who
+CLI@OH1CALL> who
 Master/Client Information:
   Mode: MASTER
   Client[0]: STATION1
   Client[1]: STATION2
-ready> show dhcp
+CLI@OH1CALL> show dhcp
 DHCP/ARP Entries:
   [0] 192.168.1.10  STATION1
   [1] 192.168.1.11  STATION2
-ready>
+CLI@OH1CALL>
 ```
 
 ### Troubleshooting
@@ -144,19 +144,19 @@ FreeRTOS Tasks (10):
   RadioISR        Pri:5 Stack:128
   RadioProc       Pri:4 Stack:256
   ...
-ready> show memory
+CLI@OH1CALL> show memory
 Memory Usage:
   Heap Free: 8192 bytes
   Heap Min:  7456 bytes
   RAM Used:  64648 / 65536 (98.9%)
-ready> show config
+CLI@OH1CALL> show config
 Configuration:
   Network ID: 5
   Frequency: 437.000 MHz
   Mode: Master
   Modulation: 22
   Radio State: ON
-ready>
+CLI@OH1CALL>
 ```
 
 ## Implementation Details

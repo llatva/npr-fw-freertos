@@ -45,9 +45,15 @@ HAL_StatusTypeDef Watchdog_Init(void)
 void Watchdog_Refresh(void)
 {
     /* Start IWDG on first refresh (after scheduler has started) */
+#ifdef DISABLE_IWDG
+    /* Debug build (make IWDG=0): the hardware watchdog is never started */
+    return;
+#endif
     if (!iwdg_started) {
-        if (HAL_IWDG_Init(&hiwdg) == HAL_OK) {
+        HAL_StatusTypeDef rc = HAL_IWDG_Init(&hiwdg);
+        if (rc == HAL_OK) {
             iwdg_started = 1;
+            HAL_IWDG_Refresh(&hiwdg);   /* explicit reload with the final prescaler/reload values */
         }
     }
     

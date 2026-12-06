@@ -27,7 +27,7 @@ extern "C" {
 
 /* Exported constants --------------------------------------------------------*/
 #define CLI_MAX_LINE_LEN       (100)
-#define CLI_MAX_RESPONSE_LEN   (400)
+#define CLI_MAX_RESPONSE_LEN   (512)
 
 /* Exported types ------------------------------------------------------------*/
 
@@ -47,7 +47,6 @@ typedef struct {
     void *user_data;               /* User-specific data for callback */
     uint8_t *response_buffer;      /* Buffer for command responses */
     uint16_t response_size;        /* Size of response buffer */
-  uint8_t allow_dfu_command;     /* 1: allow dfu command, 0: deny */
 } CLI_Context_t;
 
 /* Exported functions --------------------------------------------------------*/
@@ -57,12 +56,11 @@ typedef struct {
  * @param ctx: Pointer to CLI context
  * @param output_func: Output callback function
  * @param user_data: User data passed to callback
- * @param allow_dfu_command: 1 to allow dfu command, 0 to deny
  * @param response_buffer: Buffer for responses
  * @param buffer_size: Size of response buffer
  */
 void CLI_Init(CLI_Context_t *ctx, CLI_OutputFunc_t output_func, 
-              void *user_data, uint8_t allow_dfu_command,
+              void *user_data,
               uint8_t *response_buffer, uint16_t buffer_size);
 
 /**

@@ -23,6 +23,7 @@
 #include "main.h"
 #include "task_tdma.h"
 #include "fec_codec.h"
+#include "watchdog.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -158,12 +159,18 @@ static int si_cts_read_answer(uint8_t *data, uint32_t size, uint32_t timeout)
         (void)spi_xfer(0x44);
         cts = spi_xfer(0x00);
         loops++;
+        /* A missing/unresponsive Si4463 makes this loop spin for ~1 s at TDMA task priority,
+         * starving the watchdog task: keep the IWDG fed from the (bounded) wait. */
+        if ((loops & 0x3FFU) == 0U && timeout >= 800U && __get_IPSR() == 0U) {
+            Watchdog_Refresh();
+        }
     }
     if (size > 0U && loops < timeout) {
         spi_read(data, size);
     }
     SI_CS_HIGH();
     Radio_DelayUs(1);
+    radio_stats.last_cts_byte = cts;
     if (loops >= timeout) {
         radio_stats.cts_timeouts++;
         return 0;
@@ -889,7 +896,11 @@ static int configure_from_h(const uint8_t *radio_config_data)
         if (len > 0U) {
             si_send_command(radio_config_data + i, len);
             answer_loc = si_cts_read_answer(si_trash, 0, 30000);
-            if (!answer_loc) { answer = 0; }
+            if (!answer_loc) {
+                answer = 0;
+                printf("Si4463: no CTS after config command at offset %lu (cmd 0x%02X, CTS byte 0x%02X)\r\n",
+                       (unsigned long)i, (unsigned)radio_config_data[i], (unsigned)radio_stats.last_cts_byte);
+            }
         }
         i += len;
     } while (len > 0U && answer == 1);
@@ -1038,6 +1049,14 @@ void Radio_ComputeFreqParams(void)
     channel_RX = 0;
 
     set_frequency(tx_f, 10);
+}
+
+void Radio_PrintHwDiag(void)
+{
+    printf("Si4463 diag: SPI1 CR1=%08lX CR2=%08lX SR=%08lX | GPIOA MODER=%08lX AFRL=%08lX IDR=%04lX ODR=%04lX | TIM2 CNT=%lu\r\n",
+           (unsigned long)SPI1->CR1, (unsigned long)SPI1->CR2, (unsigned long)SPI1->SR,
+           (unsigned long)GPIOA->MODER, (unsigned long)GPIOA->AFR[0],
+           (unsigned long)GPIOA->IDR, (unsigned long)GPIOA->ODR, (unsigned long)TIM2->CNT);
 }
 
 int Radio_ConfigureAll(void)

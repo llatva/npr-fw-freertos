@@ -2,7 +2,7 @@
 
 This repository contains the NPR-70 modem firmware ported from mbed OS to FreeRTOS.
 
-**🟢 CORE PROTOCOL + DFU BOOTLOADER IMPLEMENTATION COMPLETE (v1.8) - READY FOR HARDWARE TEST** 
+**🟢 CORE PROTOCOL IMPLEMENTATION COMPLETE (v1.8) - READY FOR HARDWARE TEST** 
 
 ## Project Overview
 
@@ -61,7 +61,7 @@ Do not hardcode version strings elsewhere; use FW_VERSION as the single source f
 
 ### Command Line Interface (CLI)
 The modem provides two identical command-line interfaces:
-- **USB Serial CLI**: Connect via USB (USART2, 921600 baud, 8N1) - boots directly to `ready>` prompt
+- **USB Serial CLI**: Connect via USB (USART2, 921600 baud, 8N1) - boots directly to the `CLI@CALLSIGN>` prompt (preceded by an `NPR STATUS:` line)
 - **Telnet CLI**: Connect via network (TCP port 23) - same commands as serial
 
 Both interfaces share the same command library and provide identical functionality:
@@ -160,9 +160,6 @@ make
 # Build application firmware (ELF/HEX/BIN + memory/app-region report)
 make build
 
-# Build standalone DFU handoff bootloader
-make bootloader
-
 # Full rebuild of application firmware
 make rebuild
 
@@ -172,23 +169,16 @@ make clean
 
 ### Flashing Commands
 ```bash
-# Flash bootloader to start of flash (0x08000000)
-make flash-bootloader
-
-# Flash application via ST-LINK to app base (0x08002000)
+# Flash application via ST-LINK to app base (0x08000000)
 make flash-app-stlink
-
-# Flash application via USB DFU to app base (0x08002000)
-make dfu-flash
 
 # Alias of flash-app-stlink
 make flash
 ```
 
-### Bootloader/App Layout
-- Bootloader region: `0x08000000..0x08001FFF` (8 KB reserved)
-- Application base: `0x08002000`
-- Application vector table is relocated at build time with `VECT_TAB_OFFSET=0x00002000`.
+### Flash Layout
+- Application base: `0x08000000` (no bootloader; the MCU is reached through a CH340 serial bridge, so USB DFU is not available — flash via ST-LINK)
+- Application region ends at `0x0803EFFF`; config pages follow at `0x0803F000`.
 
 ## Configuration
 
@@ -242,7 +232,8 @@ Upon boot, you'll see:
   NPR-70 Modem - FreeRTOS v1.0
   Type 'help' for commands
 ========================================
-ready>
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL>
 ```
 
 ### Telnet Console (Network Interface)
@@ -253,13 +244,13 @@ telnet <modem-ip> 23
 ```
 
 Both serial and telnet consoles provide the same operational command set for normal modem control.
-The `dfu` command is intentionally restricted to the local serial console.
 
 ### Available Commands
 
 ```
 help, ?           - Show command list
-version           - Show firmware version and build info
+version, ver      - Show firmware version and build info
+uptime            - Show time since boot
 status            - Show modem status (mode, radio state, connection)
 status watch      - Stream status every second (Ctrl+C to stop)
 who               - Show master/client information and connected clients
@@ -276,7 +267,6 @@ TX_test <seconds> - Legacy alias for RF TX test (1-120)
 save              - Save configuration to flash memory
 set <param> <val> - Set configuration parameter
 reset_to_default  - Factory reset (restore defaults and reboot)
-dfu               - Enter STM32 ROM DFU mode
 reboot            - Restart the modem
 exit, logout      - Close connection (Telnet only)
 ```
@@ -293,26 +283,34 @@ Use `set <parameter> <value>` to configure:
 
 ### Quick Start Example
 ```
-ready> set callsign OH1CALL
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL> set callsign OH1CALL
 Callsign set to OH1CALL
-ready> set network_id 5
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL> set network_id 5
 Network ID set to 5
-ready> set frequency 437.000
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL> set frequency 437.000
 Frequency set to 437.000 MHz
-ready> set is_master yes
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL> set is_master yes
 Master mode enabled
-ready> radio on
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL> radio on
 Radio is now ON.
-ready> status
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL> status
 Modem Status:
   Mode: Master
   Radio: ON
   Client ID: 0
   Connection: Disconnected
   Uptime: 42 sec
-ready> save
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL> save
 Configuration saved to flash successfully.
-ready>
+NPR STATUS: mode=client, f=437.000, radio=off, RF_power=20, modulation=22. Type 'help' to see help.
+CLI@OH1CALL>
 ```
 
 ## Port Details

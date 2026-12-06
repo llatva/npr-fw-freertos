@@ -8,7 +8,7 @@
  * 
  * Memory Layout:
  * - Flash: 256KB (0x08000000 - 0x0803FFFF)
- *   - Application: 0x08002000 - 0x0803EFFF (after the 8KB bootloader)
+ *   - Application: 0x08000000 - 0x0803EFFF (no bootloader; flashed via ST-LINK)
  *   - Config Storage: 4KB (0x0803F000 - 0x0803FFFF) - pages 126/127, main + backup copy
  * 
  * - SRAM1: 48KB (0x20000000 - 0x2000BFFF)
@@ -33,7 +33,7 @@ _Min_Stack_Size = 0x600;  /* 1.5KB for main stack (MSP) (reduced from 2KB) */
 /* Specify the memory areas */
 MEMORY
 {
-  FLASH      (rx)  : ORIGIN = 0x08002000, LENGTH = 244K   /* Application flash (after 8KB bootloader), ends at 0x0803F000 */
+  FLASH      (rx)  : ORIGIN = 0x08000000, LENGTH = 252K   /* Application flash, ends at 0x0803F000 */
   CONFIG     (r)   : ORIGIN = 0x0803F000, LENGTH = 4K     /* Persistent config storage: pages 126 (main) + 127 (backup) */
   SRAM1      (rwx) : ORIGIN = 0x20000000, LENGTH = 48K    /* Main SRAM */
   SRAM2      (rwx) : ORIGIN = 0x10000000, LENGTH = 16K    /* SRAM2 (optional for DMA) */
@@ -123,6 +123,15 @@ SECTIONS
 
   /* Uninitialized data section */
   . = ALIGN(4);
+  /* Variables that must survive a watchdog/software reset (not zeroed by startup) */
+  .noinit (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.noinit)
+    *(.noinit*)
+    . = ALIGN(4);
+  } >SRAM1
+
   .bss :
   {
     /* This is used by the startup in order to initialize the .bss section */

@@ -46,6 +46,17 @@
 #include "watchdog.h"
 #include <stdio.h>
 
+/* Bring-up staging (set with `make rebuild BRINGUP_STAGE=n`):
+ *   0 = clock + USART2 only, polled echo + heartbeat, no FreeRTOS
+ *   1 = + FreeRTOS scheduler with only the serial CLI task
+ *   2 = + TIM2, watchdog init, globals, mutexes, queue, event group, flash config
+ *   3 = + SPI1/SPI3, external SRAM and W5500 init
+ *   4 = full firmware (radio core + all tasks)
+ */
+#ifndef BRINGUP_STAGE
+#define BRINGUP_STAGE 4
+#endif
+
 /* Private typedef -----------------------------------------------------------*/
 
 /* Private define ------------------------------------------------------------*/
@@ -134,14 +145,16 @@ static void vWatchdogTask(void *pvParameters)
             Watchdog_Refresh();
             reported = 0;
         } else if (!reported) {
-            char msg[96];
+            /* Buffer in SRAM2 keeps this task's small stack free for printf */
+            static char msg[192] __attribute__((section(".sram2")));
             reported = 1;
             (void)Watchdog_GetStatus(msg, sizeof(msg));
             printf("WATCHDOG: task stalled, IWDG no longer fed\r\n%s", msg);
         }
         
-        /* Run every 1 second */
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(1000));
+        /* Every 250 ms: keeps the IWDG fed even if its real timeout is shorter than the
+         * configured 4 s (seen: unit resetting well under 1 s after the IWDG start). */
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(250));
     }
 }
 
@@ -163,9 +176,17 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+#if BRINGUP_STAGE < 4
+  /* Radio ISR path is not initialised before stage 4 */
+  HAL_NVIC_DisableIRQ(SI4463_INT_EXTI_IRQn);
+#endif
+#if BRINGUP_STAGE >= 3
   MX_SPI1_Init();
   MX_SPI3_Init();
+#endif
+#if BRINGUP_STAGE >= 2
   MX_TIM2_Init();
+#endif
   MX_USART2_UART_Init();
 
   /* Print boot banner using centralized firmware version string. */
@@ -175,7 +196,40 @@ int main(void)
   printf("Clock: 80 MHz, MSI %s\r\n", g_msi_pll_locked ? "locked to LSE (accurate)" : "free-running (no LSE crystal: TDMA timing is only +-1 %)");
   printf("=================================\r\n");
   printf("Boot: HAL Init OK\r\n");
+  printf("Boot: BRINGUP_STAGE=%d\r\n", BRINGUP_STAGE);
+  printf("Reset cause:%s%s%s%s%s%s\r\n",
+         (RCC->CSR & RCC_CSR_IWDGRSTF) ? " IWDG" : "", (RCC->CSR & RCC_CSR_WWDGRSTF) ? " WWDG" : "",
+         (RCC->CSR & RCC_CSR_SFTRSTF) ? " SOFTWARE" : "", (RCC->CSR & RCC_CSR_BORRSTF) ? " BOR/POR" : "",
+         (RCC->CSR & RCC_CSR_PINRSTF) ? " PIN" : "", (RCC->CSR & RCC_CSR_LPWRRSTF) ? " LOWPOWER" : "");
+  extern volatile uint32_t g_noinit_uptime_ms, g_noinit_magic;
+  if (g_noinit_magic == 0xB007C0DEU) {
+    printf("Previous run lasted %lu ms\r\n", (unsigned long)g_noinit_uptime_ms);
+  } else {
+    printf("Previous run: no record (power-up)\r\n");
+  }
+  g_noinit_magic = 0;
+  RCC->CSR |= RCC_CSR_RMVF;
 
+#if BRINGUP_STAGE == 0
+  /* Stage 0: no RTOS. Heartbeat once a second and echo received characters (polled). */
+  {
+    uint32_t last = HAL_GetTick();
+    uint32_t beats = 0;
+    for (;;) {
+      uint8_t c;
+      if (HAL_UART_Receive(&huart2, &c, 1, 10) == HAL_OK) {
+        HAL_UART_Transmit(&huart2, &c, 1, 100);
+      }
+      if ((HAL_GetTick() - last) >= 1000U) {
+        last += 1000U;
+        HAL_GPIO_TogglePin(GPIOA, LED_CONNECTED_PIN);
+        printf("alive %lu\r\n", (unsigned long)++beats);
+      }
+    }
+  }
+#endif
+
+#if BRINGUP_STAGE >= 2
   /* Start TIM2 for microsecond timing */
   HAL_TIM_Base_Start_IT(&htim2);
   printf("Boot: TIM2 started\r\n");
@@ -210,6 +264,9 @@ int main(void)
   }
   printf("Boot: Mutexes created\r\n");
   
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 3
   /* Initialize and TEST external SRAM early - NOW MANDATORY */
   /* External SRAM is REQUIRED for this firmware to operate */
   printf("Boot: Checking for external SRAM (REQUIRED)...\r\n");
@@ -238,6 +295,9 @@ int main(void)
            (int)sram_init_status, (int)sram_test_status);
   }
 
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 2
   /* Radio RX/TX paths use lock-free FIFOs owned by radio_core.c (no FreeRTOS queues) */
   uint8_t eth_tx_queue_size = ETHERNET_TX_QUEUE_SIZE_EXTERNAL;
 
@@ -269,6 +329,9 @@ int main(void)
     printf("Boot: Using factory defaults\r\n");
   }
 
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 3
   /* W5500 Ethernet configuration */
   hw5500.hspi = &hspi3;
   hw5500.cs_port = GPIOA;
@@ -303,6 +366,9 @@ int main(void)
     #endif
   }
   
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 4
   /* Radio core: direct-register SPI1, TIM2 compare channels, EXTI3. The Si4463 itself is
    * reset and configured by the TDMA task once the scheduler runs (blocking, ~1.5 s). */
   printf("Boot: Initializing radio core...\r\n");
@@ -334,17 +400,25 @@ int main(void)
   printf("  - TelnetTask_Init...\r\n");
   TelnetTask_Init(&hw5500);
   
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 1
   printf("  - SerialCLI_Init...\r\n");
   SerialCLI_Init(&huart2);
   
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 4
   printf("  - MonitorTask_Init...\r\n");
   MonitorTask_Init();
   
   printf("Boot: Task modules initialized\r\n");
+#endif /* BRINGUP_STAGE */
 
   /* Create FreeRTOS tasks */
   printf("Boot: Creating FreeRTOS tasks...\r\n");
   
+#if BRINGUP_STAGE >= 4
   /* Radio tasks - highest priority for timing-critical TDMA */
   /* Stack reduced conservatively by 10-15% based on typical usage patterns */
   if (xTaskCreate(vRadioTask, "Radio", 320, NULL, PRIORITY_RADIO_ISR_HANDLER, &xRadioISRHandlerTask) != pdPASS) {
@@ -380,22 +454,30 @@ int main(void)
     Error_Handler();
   }
   
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 1
   /* Serial CLI task - interactive USB console */
   if (xTaskCreate(vSerialCLITask, "SerialCLI", SERIAL_CLI_TASK_STACK_SIZE, NULL, SERIAL_CLI_TASK_PRIORITY, &xSerialCLITask) != pdPASS) {
     printf("FATAL: Failed to create SerialCLI task!\r\n");
     Error_Handler();
   }
   
+#endif /* BRINGUP_STAGE */
+
+#if BRINGUP_STAGE >= 4
   /* Watchdog task - lowest priority, runs periodically */
-  if (xTaskCreate(vWatchdogTask, "Watchdog", 192, NULL, tskIDLE_PRIORITY + 1, &xWatchdogTask) != pdPASS) {
+  if (xTaskCreate(vWatchdogTask, "Watchdog", 320, NULL, tskIDLE_PRIORITY + 1, &xWatchdogTask) != pdPASS) {
     printf("FATAL: Failed to create Watchdog task!\r\n");
     Error_Handler();
   }
   
+#endif /* BRINGUP_STAGE */
+
   /* Monitor task - lowest priority, periodic health checks */
   /* Note: MonitorTask_Init already created the task, no xTaskCreate needed here */
   
-  printf("Boot: All tasks created successfully\r\n");
+  printf("Boot: All tasks created, heap free=%u\r\n", (unsigned int)xPortGetFreeHeapSize());
 
   /* Start scheduler */
   printf("Boot: Starting FreeRTOS scheduler...\r\n\r\n");
@@ -690,7 +772,11 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
   (void) xTask;
   /* Report stack overflow info then halt */
-  printf("vApplicationStackOverflowHook: Task '%s' overflowed stack\r\n", pcTaskName ? pcTaskName : "(unknown)");
+  /* Polled raw output: printf would run on the already overflowed stack. */
+  __disable_irq();
+  const char *msg = "\r\nSTACK OVERFLOW in task: ";
+  for (; *msg; msg++) { while (!(USART2->ISR & USART_ISR_TXE)) { } USART2->TDR = (uint8_t)*msg; }
+  for (msg = pcTaskName ? pcTaskName : "?"; *msg; msg++) { while (!(USART2->ISR & USART_ISR_TXE)) { } USART2->TDR = (uint8_t)*msg; }
   for (;;) {
     __BKPT(0);
   }

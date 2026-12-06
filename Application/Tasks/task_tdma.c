@@ -452,7 +452,9 @@ static void radio_bringup(void)
     for (int attempt = 1; attempt <= RADIO_BRINGUP_ATTEMPTS && !ok; attempt++) {
         ok = Radio_ConfigureAll();
         if (!ok) {
-            printf("ERROR: Si4463 initialization failed (attempt %d/%d)\r\n", attempt, RADIO_BRINGUP_ATTEMPTS);
+            printf("ERROR: Si4463 initialization failed (attempt %d/%d, last CTS byte 0x%02X, CTS timeouts %lu)\r\n",
+                   attempt, RADIO_BRINGUP_ATTEMPTS, (unsigned)radio_stats.last_cts_byte,
+                   (unsigned long)radio_stats.cts_timeouts);
             vTaskDelay(pdMS_TO_TICKS(200));
         }
     }

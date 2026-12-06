@@ -6,6 +6,9 @@
   */
 
 #include "main.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "semphr.h"
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/times.h>
@@ -15,20 +18,39 @@
 extern UART_HandleTypeDef huart2;
 
 /**
+ * @brief Raw USART2 console output, safe to call from several tasks.
+ * HAL_UART_Transmit returns HAL_BUSY (dropping the text) when another task is mid-transmit,
+ * so output is polled straight to the data register under a mutex once the scheduler runs.
+ * In ISRs / with interrupts masked it just polls, unserialised.
+ */
+void Console_Write(const uint8_t *data, uint32_t len)
+{
+    static SemaphoreHandle_t mutex = NULL;
+    static StaticSemaphore_t mutex_buf;
+    uint8_t locked = 0;
+
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && __get_IPSR() == 0 && __get_PRIMASK() == 0) {
+        if (mutex == NULL) {
+            taskENTER_CRITICAL();
+            if (mutex == NULL) { mutex = xSemaphoreCreateMutexStatic(&mutex_buf); }
+            taskEXIT_CRITICAL();
+        }
+        locked = (xSemaphoreTake(mutex, portMAX_DELAY) == pdTRUE);
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        while ((USART2->ISR & UART_FLAG_TXE) == 0) {}
+        USART2->TDR = data[i];
+    }
+    if (locked) { xSemaphoreGive(mutex); }
+}
+
+/**
  * @brief Redirect printf to UART2
  */
 int _write(int file, char *ptr, int len)
 {
     if (file == STDOUT_FILENO || file == STDERR_FILENO) {
-        /* If inside ISR or interrupts are disabled, avoid HAL functions that rely on SysTick */
-        if (__get_IPSR() != 0 || __get_PRIMASK() != 0) {
-            for (int i = 0; i < len; i++) {
-                while ((USART2->ISR & UART_FLAG_TXE) == 0) {}
-                USART2->TDR = ptr[i];
-            }
-        } else {
-            HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
-        }
+        Console_Write((const uint8_t *)ptr, (uint32_t)len);
         return len;
     }
     errno = EBADF;
