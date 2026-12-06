@@ -20,4 +20,4 @@ Configuration is stored in flash and can be changed from the CLI or the web Conf
 
 ### Radio Bands
 - **70cm band**: 420-450 MHz (default)
-- **2m band**: 144-148 MHz, not supported in the current port (see [REVIEW-OPUS.md](../REVIEW-OPUS.md))
+- **2m band**: 144-148 MHz, not supported in the current port

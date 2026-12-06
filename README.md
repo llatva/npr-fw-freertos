@@ -4,7 +4,7 @@ Firmware for the NPR-70 amateur radio data modem, running on an STM32L432KC with
 
 This is a port of the original mbed OS firmware to FreeRTOS 11 LTS.
 
-- **Firmware version**: 1.14.0 (see [docs/CHANGELOG.md](docs/CHANGELOG.md))
+- **Firmware version**: 1.14.0
 - **Original firmware**: Guillaume F. F4HDK (2017-2020)
 - **FreeRTOS port**: Lasse OH3HZB (2025-2026)
 - **License**: GPLv3
@@ -72,13 +72,11 @@ Then open `http://<modem-ip>/` in a browser for the web GUI, or `telnet <modem-i
 | [docs/BUILD.md](docs/BUILD.md) | Toolchain, build and flash commands, build options, flash layout, memory usage |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Stored configuration, defaults, radio bands |
 | [docs/CLI.md](docs/CLI.md) | Serial and telnet console usage, command list, configuration parameters, examples |
-| [TELNET_COMMANDS.md](TELNET_COMMANDS.md) | Full command reference |
+| [docs/TELNET_COMMANDS.md](docs/TELNET_COMMANDS.md) | Full command reference |
 | [docs/WEB_GUI.md](docs/WEB_GUI.md) | Web GUI pages, endpoints and access rules |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Task design, data flow, protocol stack, memory and driver design |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Task design, data flow, protocol stack, memory and driver design |
 | [docs/PORT_NOTES.md](docs/PORT_NOTES.md) | Port background, code layout, verification status, known limitations |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | Version history |
-| [REVIEW-OPUS.md](REVIEW-OPUS.md) | Open review items against the original firmware |
-| [CLI-REVIEW.md](CLI-REVIEW.md) | CLI parity review against the mbed reference |
 
 ## Versioning
 
@@ -90,7 +88,8 @@ The firmware builds warning-free and the console, telnet and web interfaces run 
 
 ## Credits and license
 
-Original NPR-70 firmware: Copyright (c) 2017-2020 Guillaume F. F4HDK
+Original NPR-70 firmware: Copyright (c) 2017-2020 Guillaume F. F4HDK.
+
 FreeRTOS port: Copyright (c) 2025-2026 Lasse OH3HZB
 
 Licensed under GPLv3.
