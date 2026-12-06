@@ -158,9 +158,8 @@ void CLI_SendWelcome(CLI_Context_t *ctx) {
     const char *welcome = 
         "\r\n"
         "===============================================================\r\n"
-        "  NPR-70 / TACNPR modem\r\n"
-        "  Firmware: " FW_VERSION "\r\n"
-        "  Original fw by Guillaume F4HDK, FreeRTOS port by Lasse OH3HZB\r\n"
+        "  NPR modem firmware " FW_VERSION "\r\n"
+        "  Originally by Guillaume F4HDK, FreeRTOS port by Lasse OH3HZB\r\n"
         "  Type 'help' for help\r\n"
         "===============================================================\r\n";
     
