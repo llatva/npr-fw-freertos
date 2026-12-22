@@ -44,8 +44,14 @@ extern "C" {
 
 /* Magic number to verify valid configuration */
 #define CONFIG_MAGIC_NUMBER     0x4E505237  /* "NPR7" */
-#define CONFIG_VERSION          2           /* v2: is_master, MAC LS bytes, telnet_last_active, transmission_method */
-#define CONFIG_VERSION_MIN      1           /* v1 images are layout-compatible (new fields live in 'reserved') */
+#define CONFIG_VERSION          3           /* v3: radio address table entries 4.. appended after the v2 layout */
+#define CONFIG_VERSION_MIN      1           /* v1/v2 images load unchanged (v2 fields live in 'reserved') */
+
+/* The v1/v2 layout (CONFIG_V2_SIZE bytes) is frozen with 4 address table entries; later
+ * entries are appended, so no field ever moves and old images stay readable. */
+#define CONFIG_LEGACY_TABLE_SIZE  4
+#define CONFIG_EXT_TABLE_SIZE     (RADIO_ADDR_TABLE_SIZE - CONFIG_LEGACY_TABLE_SIZE)
+#define CONFIG_V2_SIZE            268U
 
 /* Exported types ------------------------------------------------------------*/
 
@@ -90,10 +96,10 @@ typedef struct __attribute__((packed)) {
     char radio_my_callsign[16];
     char radio_master_callsign[16];
     
-    /* Radio Address Table */
-    uint32_t radio_addr_table_IP_begin[RADIO_ADDR_TABLE_SIZE];
-    uint32_t radio_addr_table_IP_size[RADIO_ADDR_TABLE_SIZE];
-    char radio_addr_table_callsign[RADIO_ADDR_TABLE_SIZE][16];
+    /* Radio Address Table: entries 0..3 (entries 4.. are in the v3 extension below) */
+    uint32_t radio_addr_table_IP_begin[CONFIG_LEGACY_TABLE_SIZE];
+    uint32_t radio_addr_table_IP_size[CONFIG_LEGACY_TABLE_SIZE];
+    char radio_addr_table_callsign[CONFIG_LEGACY_TABLE_SIZE][16];
     
     /* IP Configuration */
     uint32_t radio_IP_start;
@@ -113,8 +119,20 @@ typedef struct __attribute__((packed)) {
     uint8_t  transmission_method;
 
     uint8_t reserved[59];               /* Reserved for future use */
+
+    /* ---- end of the v1/v2 layout (CONFIG_V2_SIZE bytes) ---- */
+
+    /* v3: radio address table entries CONFIG_LEGACY_TABLE_SIZE.. (ignored for v1/v2 images) */
+    uint32_t radio_addr_table_IP_begin_ext[CONFIG_EXT_TABLE_SIZE];
+    uint32_t radio_addr_table_IP_size_ext[CONFIG_EXT_TABLE_SIZE];
+    char radio_addr_table_callsign_ext[CONFIG_EXT_TABLE_SIZE][16];
     
 } FlashConfig_t;
+
+_Static_assert(CONFIG_EXT_TABLE_SIZE >= 1, "RADIO_ADDR_TABLE_SIZE must exceed CONFIG_LEGACY_TABLE_SIZE");
+_Static_assert(__builtin_offsetof(FlashConfig_t, radio_addr_table_IP_begin_ext) == CONFIG_V2_SIZE,
+               "v1/v2 flash config layout changed");
+_Static_assert(sizeof(FlashConfig_t) <= FLASH_PAGE_SIZE, "flash config exceeds one page");
 
 /* Exported functions --------------------------------------------------------*/
 

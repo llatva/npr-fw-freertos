@@ -82,7 +82,7 @@ HAL_StatusTypeDef W5500_Init(W5500_Context_t *ctx)
 /**
   * @brief  Read multiple bytes from W5500
   */
-HAL_StatusTypeDef W5500_ReadData(W5500_Context_t *ctx, uint16_t addr, uint8_t block,
+static HAL_StatusTypeDef W5500_ReadChunk(W5500_Context_t *ctx, uint16_t addr, uint8_t block,
                                   uint8_t *data, uint16_t len)
 {
     HAL_StatusTypeDef status;
@@ -134,7 +134,7 @@ HAL_StatusTypeDef W5500_ReadData(W5500_Context_t *ctx, uint16_t addr, uint8_t bl
 /**
   * @brief  Write multiple bytes to W5500
   */
-HAL_StatusTypeDef W5500_WriteData(W5500_Context_t *ctx, uint16_t addr, uint8_t block,
+static HAL_StatusTypeDef W5500_WriteChunk(W5500_Context_t *ctx, uint16_t addr, uint8_t block,
                                    const uint8_t *data, uint16_t len)
 {
     HAL_StatusTypeDef status;
@@ -177,6 +177,47 @@ HAL_StatusTypeDef W5500_WriteData(W5500_Context_t *ctx, uint16_t addr, uint8_t b
     /* Unlock SPI bus */
     W5500_SPI_Unlock(ctx);
     
+    return status;
+}
+
+/* Bulk transfers are split so xSPI3Mutex (shared with the external SRAM) is released at
+ * least every W5500_MAX_CHUNK bytes: the radio task never waits behind a whole
+ * 1.5 KB frame. Socket buffer addresses wrap inside the W5500, so addr just advances. */
+#define W5500_MAX_CHUNK 512U
+
+HAL_StatusTypeDef W5500_ReadData(W5500_Context_t *ctx, uint16_t addr, uint8_t block,
+                                  uint8_t *data, uint16_t len)
+{
+    HAL_StatusTypeDef status = HAL_OK;
+
+    if (ctx == NULL || data == NULL || len == 0) {
+        return HAL_ERROR;
+    }
+    while (len > 0U && status == HAL_OK) {
+        uint16_t n = (len > W5500_MAX_CHUNK) ? (uint16_t)W5500_MAX_CHUNK : len;
+        status = W5500_ReadChunk(ctx, addr, block, data, n);
+        addr = (uint16_t)(addr + n);
+        data += n;
+        len = (uint16_t)(len - n);
+    }
+    return status;
+}
+
+HAL_StatusTypeDef W5500_WriteData(W5500_Context_t *ctx, uint16_t addr, uint8_t block,
+                                   const uint8_t *data, uint16_t len)
+{
+    HAL_StatusTypeDef status = HAL_OK;
+
+    if (ctx == NULL || data == NULL || len == 0) {
+        return HAL_ERROR;
+    }
+    while (len > 0U && status == HAL_OK) {
+        uint16_t n = (len > W5500_MAX_CHUNK) ? (uint16_t)W5500_MAX_CHUNK : len;
+        status = W5500_WriteChunk(ctx, addr, block, data, n);
+        addr = (uint16_t)(addr + n);
+        data += n;
+        len = (uint16_t)(len - n);
+    }
     return status;
 }
 

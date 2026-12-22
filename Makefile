@@ -54,6 +54,7 @@ C_SOURCES += Application/Ethernet/w5500_driver.c
 C_SOURCES += Application/Radio/radio_core.c
 C_SOURCES += Application/Memory/ext_sram_driver.c
 C_SOURCES += Application/Memory/config_flash.c
+C_SOURCES += Application/Memory/pkt_store.c
 C_SOURCES += Application/Common/app_common.c
 C_SOURCES += Application/Common/fec_codec.c
 C_SOURCES += Application/Common/watchdog.c

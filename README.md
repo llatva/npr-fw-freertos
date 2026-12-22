@@ -4,7 +4,7 @@ Firmware for the NPR-70 amateur radio data modem, running on an STM32L432KC with
 
 This is a port of the original mbed OS firmware to FreeRTOS 11 LTS.
 
-- **Firmware version**: 1.14.0
+- **Firmware version**: 1.15.0
 - **Original firmware**: Guillaume F. F4HDK (2017-2020)
 - **FreeRTOS port**: Lasse OH3HZB (2025-2026)
 - **License**: GPLv3
@@ -18,7 +18,7 @@ The NPR-70 is a data modem for the 70 cm band (420-450 MHz, default). Modems are
 **Radio**
 - TDMA scheduling: 100 ms frames, slot allocation and timing advance from the master
 - GMSK modulation with selectable rate, FEC (4,3) error correction
-- Segmented IPv4 transport over the air, with per-client reassembly and BER/RSSI statistics
+- Segmented IPv4 transport over the air, with per-client reassembly and BER/RSSI statistics; up to 7 clients per master
 - Radio FDD downlink: UDP port 6716 on the LAN is injected as a raw radio frame
 - Temperature supervision and recalibration of the Si4463
 
@@ -43,7 +43,7 @@ Management interfaces that change settings (telnet, serial, web configuration) a
 - **Radio**: Silicon Labs Si4463 (SPI1)
 - **Ethernet**: WIZnet W5500 (SPI3)
 - **Serial console**: USART2 through a CH340 USB bridge (no USB DFU; flash with ST-LINK)
-- **External SRAM**: optional 128 kB SPI SRAM (23LC1024), auto-detected at boot
+- **External SRAM**: optional 128 kB SPI SRAM (23LC1024), auto-detected at boot; holds radio -> LAN packets in transit (internal RAM fallback when absent)
 
 ## Quick start
 

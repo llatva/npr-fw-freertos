@@ -33,7 +33,11 @@ extern "C" {
 #include "ext_sram_driver.h"  /* For ExtSRAM_Context_t */
 
 /* Radio configuration constants - from si4463_driver.h */
-#define RADIO_ADDR_TABLE_SIZE 4  /* Reduced from 16 to save heap (4×1600 = 6.4KB vs 25.6KB) */
+/* Radio clients served by a master: 7, as in the original firmware. This is also the TDMA
+ * limit: the master allocator has two 4-phase multi-frame slots and the discovery slot uses
+ * the 8th position (task_tdma.c). Reassembly buffers live in the packet store (pkt_store.h),
+ * so internal RAM cost per client is ~75 bytes. */
+#define RADIO_ADDR_TABLE_SIZE 7
 
 /* RX FIFO configuration - EXTERNAL SRAM IS MANDATORY */
 /* Always use larger buffers since external SRAM is required */
@@ -51,8 +55,7 @@ extern uint16_t RX_FIFO_SIZE_ACTIVE;
 #define RADIO_TX_QUEUE_SIZE_EXTERNAL     4   /* Always used */
 #define ETHERNET_RX_QUEUE_SIZE_INTERNAL  1   /* Not used (kept for compatibility) */
 #define ETHERNET_RX_QUEUE_SIZE_EXTERNAL  2   /* Always used */
-#define ETHERNET_TX_QUEUE_SIZE_INTERNAL  1   /* Not used (kept for compatibility) */
-#define ETHERNET_TX_QUEUE_SIZE_EXTERNAL  2   /* Always used */
+/* xEthernetTxQueue carries PktDesc_t, depth PKT_DESC_QUEUE_DEPTH (pkt_store.h) */
 
 /* Packet buffer sizes - always use external sizes (SRAM mandatory) */
 #define RADIO_PACKET_DATA_SIZE_INTERNAL   384  /* Not used (kept for compatibility) */
@@ -80,16 +83,6 @@ typedef struct {
     uint16_t length;        /* Packet length */
     uint8_t data[RADIO_PACKET_DATA_SIZE_INTERNAL];      /* Packet data - sized for internal RAM */
 } RadioRxPacket_t;
-
-/**
- * @brief Ethernet packet structure  
- * Note: Uses INTERNAL size for static allocation. Runtime checks limit actual usage.
- */
-typedef struct {
-    uint16_t socket;        /* Socket number */
-    uint16_t length;        /* Packet length */
-    uint8_t data[ETHERNET_PACKET_DATA_SIZE_INTERNAL];     /* Packet data - sized for internal RAM */
-} EthernetPacket_t;
 
 /**
  * @brief LAN configuration structure

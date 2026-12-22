@@ -22,6 +22,7 @@
 #include "task.h"
 #include "queue.h"
 #include "watchdog.h"
+#include "pkt_store.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -31,14 +32,15 @@
 #define PROTOCOL_TDMA_ALLOC     0x1F
 #define PROTOCOL_NULL           0x00
 
-/* Per-client packet reassembly buffers - allocated lazily from the heap */
-uint8_t *ethernet_buffer[RADIO_ADDR_TABLE_SIZE];
-uint32_t buffer_last_used_ms[RADIO_ADDR_TABLE_SIZE];
-
-/* Reassembly state per client */
-static uint16_t size_received[RADIO_ADDR_TABLE_SIZE];
-static uint8_t  prev_seg_counter[RADIO_ADDR_TABLE_SIZE];
-static uint8_t  curr_pkt_counter[RADIO_ADDR_TABLE_SIZE];
+/* Per-client reassembly: each LID fills one packet store slot (external SRAM when present).
+ * The slot is handed to the Ethernet task on the last segment; a slot that sees no segment
+ * for REASSEMBLY_STALE_MS is returned to the pool. */
+#define REASSEMBLY_STALE_MS     2000U
+static int8_t     rx_slot[RADIO_ADDR_TABLE_SIZE];
+static TickType_t rx_slot_tick[RADIO_ADDR_TABLE_SIZE];
+static uint16_t   size_received[RADIO_ADDR_TABLE_SIZE];
+static uint8_t    prev_seg_counter[RADIO_ADDR_TABLE_SIZE];
+static uint8_t    curr_pkt_counter[RADIO_ADDR_TABLE_SIZE];
 
 /* Decoded frame (radio task only) */
 static uint8_t data_RX[360];
@@ -47,40 +49,33 @@ static uint32_t fec_error_count;
 static SemaphoreHandle_t push_mutex;          /* serialises Radio_SegmentAndPush() producers */
 static TaskHandle_t radio_task_handle;
 
-static void ProcessIPv4Packet(uint8_t client_ID, uint8_t *data, uint16_t size);
+static void ForwardIPv4Packet(uint8_t LID);
 static int  radio_RX_FIFO_dequeue(void);
 static int  FDDup_RX_FIFO_dequeue(void);
 
-/* ---- Lazy reassembly buffers ---------------------------------------------- */
-static uint8_t *GetOrAllocBuffer(uint8_t LID)
+/* ---- Reassembly slots -------------------------------------------------------- */
+static void FreeStaleSlots(void)
 {
-    if (LID >= RADIO_ADDR_TABLE_SIZE) return NULL;
-    if (ethernet_buffer[LID] != NULL) return ethernet_buffer[LID];
-
-    uint16_t buf_size = GetActiveEthernetPacketDataSize();
-    /* Keep a safety margin so task stacks and transient frame buffers are not starved. */
-    if (xPortGetFreeHeapSize() <= (size_t)(buf_size + 200U)) return NULL;
-
-    uint8_t *buf = pvPortMalloc(buf_size);
-    if (buf == NULL) return NULL;
-    memset(buf, 0, buf_size);
-    ethernet_buffer[LID] = buf;
-    buffer_last_used_ms[LID] = xTaskGetTickCount() * portTICK_PERIOD_MS;
-    return buf;
-}
-
-static void FreeIdleBuffers(void)
-{
-    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    TickType_t now = xTaskGetTickCount();
     for (int i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
-        if (ethernet_buffer[i] != NULL &&
-            now > buffer_last_used_ms[i] && (now - buffer_last_used_ms[i]) > 60000) {
-            vPortFree(ethernet_buffer[i]);
-            ethernet_buffer[i] = NULL;
-            buffer_last_used_ms[i] = 0;
+        if (rx_slot[i] != PKT_SLOT_NONE &&
+            (now - rx_slot_tick[i]) > pdMS_TO_TICKS(REASSEMBLY_STALE_MS)) {
+            PktStore_Free(rx_slot[i]);
+            rx_slot[i] = PKT_SLOT_NONE;
             size_received[i] = 0;
         }
     }
+}
+
+int8_t RadioTask_GetReassemblySlot(uint8_t lid, uint32_t *idle_ms)
+{
+    int8_t slot;
+    if (lid >= RADIO_ADDR_TABLE_SIZE) return PKT_SLOT_NONE;
+    slot = rx_slot[lid];
+    if (idle_ms != NULL) {
+        *idle_ms = (uint32_t)(xTaskGetTickCount() - rx_slot_tick[lid]) * portTICK_PERIOD_MS;
+    }
+    return slot;
 }
 
 void RadioTask_Init(W5500_Context_t *w5500_ctx)
@@ -88,11 +83,11 @@ void RadioTask_Init(W5500_Context_t *w5500_ctx)
     (void)w5500_ctx;
     push_mutex = xSemaphoreCreateMutex();
     for (int i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
-        ethernet_buffer[i] = NULL;
+        rx_slot[i] = PKT_SLOT_NONE;
+        rx_slot_tick[i] = 0;
         size_received[i] = 0;
         prev_seg_counter[i] = 0;
         curr_pkt_counter[i] = 0;
-        buffer_last_used_ms[i] = 0;
     }
 }
 
@@ -124,7 +119,7 @@ void vRadioTask(void *argument)
         }
         if (++idle_loops >= 2000U) {                         /* ~2 s */
             idle_loops = 0;
-            FreeIdleBuffers();
+            FreeStaleSlots();
         }
     }
 }
@@ -233,31 +228,37 @@ static int radio_RX_FIFO_dequeue(void)
                 uint8_t seg_counter = segmenter_byte & 0x07;
                 uint16_t cap = GetActiveEthernetPacketDataSize() - 14U;
 
-                if (seg_counter == 0) {                                 /* beginning of a new packet */
-                    uint8_t *buf = GetOrAllocBuffer(LID);
-                    if (buf == NULL || segment_size > (int)cap) {
-                        size_received[LID] = 0;
-                    } else {
-                        curr_pkt_counter[LID] = pkt_counter;
-                        memcpy(buf + 14, data_RX + 3, segment_size);
-                        size_received[LID] = (uint16_t)segment_size;
+                if (segment_size <= 0) {
+                    size_received[LID] = 0;
+                } else if (seg_counter == 0) {                          /* beginning of a new packet */
+                    size_received[LID] = 0;
+                    if (segment_size <= (int)cap) {
+                        if (rx_slot[LID] == PKT_SLOT_NONE) {            /* else reuse the aborted packet's slot */
+                            rx_slot[LID] = PktStore_Alloc();            /* failure counted by the store */
+                        }
+                        if (rx_slot[LID] != PKT_SLOT_NONE &&
+                            PktStore_Write(rx_slot[LID], 14U, data_RX + 3, (uint16_t)segment_size) == HAL_OK) {
+                            curr_pkt_counter[LID] = pkt_counter;
+                            size_received[LID] = (uint16_t)segment_size;
+                        }
                     }
                 } else if (seg_counter == (uint8_t)(prev_seg_counter[LID] + 1) &&
                            pkt_counter == curr_pkt_counter[LID] &&
-                           ethernet_buffer[LID] != NULL && size_received[LID] > 0 &&
-                           (size_received[LID] + segment_size) <= (int)cap) {   /* following segment */
-                    memcpy(ethernet_buffer[LID] + 14 + size_received[LID], data_RX + 3, segment_size);
+                           rx_slot[LID] != PKT_SLOT_NONE && size_received[LID] > 0 &&
+                           (size_received[LID] + segment_size) <= (int)cap &&
+                           PktStore_Write(rx_slot[LID], (uint16_t)(14U + size_received[LID]),
+                                          data_RX + 3, (uint16_t)segment_size) == HAL_OK) {   /* following segment */
                     size_received[LID] = (uint16_t)(size_received[LID] + segment_size);
-                } else {                                                 /* continuity error */
+                } else {                                                 /* continuity / write error */
                     size_received[LID] = 0;
                 }
                 prev_seg_counter[LID] = seg_counter;
-                if (ethernet_buffer[LID] != NULL) {
-                    buffer_last_used_ms[LID] = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                if (rx_slot[LID] != PKT_SLOT_NONE) {
+                    rx_slot_tick[LID] = xTaskGetTickCount();
                 }
 
                 if (is_last_seg && size_received[LID] > 0) {
-                    ProcessIPv4Packet(LID, ethernet_buffer[LID], (uint16_t)(size_received[LID] + 14U));
+                    ForwardIPv4Packet(LID);
                     RX_radio_IPv4_counter++;
                     size_received[LID] = 0;
                 }
@@ -277,19 +278,22 @@ static int radio_RX_FIFO_dequeue(void)
 }
 
 /**
- * @brief Forward a reassembled Ethernet frame (14-byte header space + IPv4) to the Ethernet task.
- * @note  The Ethernet task is the single owner of W5500 socket 0.
+ * @brief Hand a reassembled frame (14-byte header space + IPv4) to the Ethernet task.
+ * @note  Only the slot descriptor is queued; on success the Ethernet task owns (and frees)
+ *        the slot. On a full queue the packet is dropped and the slot kept for the next one.
+ *        The Ethernet task is the single owner of W5500 socket 0.
  */
-static void ProcessIPv4Packet(uint8_t client_ID, uint8_t *data, uint16_t size)
+static void ForwardIPv4Packet(uint8_t LID)
 {
-    static EthernetPacket_t eth_packet;
-    (void)client_ID;
+    PktDesc_t desc;
 
-    if (size <= GetActiveEthernetPacketDataSize()) {
-        eth_packet.socket = 0;
-        eth_packet.length = size;
-        memcpy(eth_packet.data, data, size);
-        (void)xQueueSend(xEthernetTxQueue, &eth_packet, pdMS_TO_TICKS(10));   /* drop on backpressure */
+    desc.slot = rx_slot[LID];
+    desc.lid  = LID;
+    desc.len  = (uint16_t)(size_received[LID] + 14U);
+    if (xQueueSend(xEthernetTxQueue, &desc, 0) == pdTRUE) {
+        rx_slot[LID] = PKT_SLOT_NONE;
+    } else {
+        PktStore_CountQueueFull();
     }
 }
 

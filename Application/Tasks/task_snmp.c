@@ -189,12 +189,16 @@ static void SNMPGetLinkStatus(void *ptr, uint8_t *len) {
     SNMPGetVar(ptr, len, (uint32_t)my_client_radio_connexion_state);
 }
 
+/* my_radio_client_ID is 0x7E while disconnected and is assigned by the master, so it
+ * can exceed this firmware's table: report 0 instead of reading past the arrays. */
+#define MY_ID_VALID()   (my_radio_client_ID < RADIO_ADDR_TABLE_SIZE)
+
 /**
  * @brief Get link distance
  * Formula: 0.15 * value (in meters)
  */
 static void SNMPGetLinkDistance(void *ptr, uint8_t *len) {
-    SNMPGetVar(ptr, len, (uint32_t)TDMA_table_TA[my_radio_client_ID]);
+    SNMPGetVar(ptr, len, MY_ID_VALID() ? (uint32_t)TDMA_table_TA[my_radio_client_ID] : 0U);
 }
 
 /**
@@ -202,7 +206,7 @@ static void SNMPGetLinkDistance(void *ptr, uint8_t *len) {
  * Formula for dBm: value/2 - 136
  */
 static void SNMPGetRSSIUp(void *ptr, uint8_t *len) {
-    SNMPGetVar(ptr, len, (uint32_t)G_radio_addr_table_RSSI[my_radio_client_ID]);
+    SNMPGetVar(ptr, len, MY_ID_VALID() ? (uint32_t)G_radio_addr_table_RSSI[my_radio_client_ID] : 0U);
 }
 
 /**
@@ -218,7 +222,7 @@ static void SNMPGetRSSIDown(void *ptr, uint8_t *len) {
  * Formula for percent: value / 500
  */
 static void SNMPGetErrUp(void *ptr, uint8_t *len) {
-    SNMPGetVar(ptr, len, (uint32_t)G_radio_addr_table_BER[my_radio_client_ID]);
+    SNMPGetVar(ptr, len, MY_ID_VALID() ? (uint32_t)G_radio_addr_table_BER[my_radio_client_ID] : 0U);
 }
 
 /**

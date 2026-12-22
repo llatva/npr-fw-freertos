@@ -85,17 +85,20 @@ The NPR-70 is a high-speed amateur radio data modem that bridges Ethernet networ
 ### Memory Map
 
 ```
-Internal SRAM (64 KB):
-├── FreeRTOS Heap (16 KB)         - Task stacks, queues, dynamic allocation
-├── Task Stacks (~10 KB)          - 9 application tasks + system tasks
-├── Global Buffers (~15 KB)       - Static buffers, tables, state
-├── BSS/Data (~15 KB)             - Initialized and zero-initialized data
-└── Available Headroom (~8 KB)    - Stack growth, temporary buffers
+SRAM1 (48 KB, 0x20000000):
+├── FreeRTOS heap (29 KB)         - Task stacks + TCBs, queues, mutexes, Ethernet RX buffer
+├── .data/.bss (~12 KB)           - Static tables and buffers, idle/timer task stacks
+└── MSP / ISR stack (1.5 KB min)  - Plus ~5 KB unreserved slack above it
 
-External SRAM (128 KB):
-├── RX FIFO Buffer (2 KB)         - Radio receive circular buffer
-├── Packet Buffers (~10 KB)       - Ethernet/radio packet staging
-└── Reserved (~116 KB)            - Future expansion
+SRAM2 (16 KB, 0x10000000, PLACE_IN_SRAM2):
+├── Radio TX frame ring (6 KB)    - Consumed by the radio ISR
+├── Radio RX FIFO (2 KB)          - Filled by the radio ISR
+└── Task-local buffers (~5 KB)    - CLI/telnet/HTTP responses, task lists, DHCP
+
+External SRAM (128 KB, 23LC1024 on SPI3, optional):
+├── 0x00000-0x00FFF (4 KB)        - Reserved: boot self-test
+├── 0x01000-0x10FFF (64 KB)       - Packet store: 32 slots x 2 KB (radio -> LAN packets)
+└── 0x11000-0x1FFFF (60 KB)       - Unused (reserved for TX staging / logging)
 
 Flash (256 KB):
 ├── Application Code (~70 KB)     - Firmware v1.8 with full routing + FDD downlink
@@ -156,7 +159,7 @@ runs **in interrupt context**, not in a task. A small task drains the received f
 - Woken by the ISR (1-tick fallback also drives `TDMA_SlaveTimeout()`), port of `radio_RX_FIFO_dequeue()`
 - FEC decode (single corrupted field is repaired from the parity field), BER/RSSI filters
 - TA measurement (master), client-ID filter, reassembly of IPv4 segments, routing by protocol byte:
-  - `0x02` (IPv4): reassemble → xEthernetTxQueue → W5500 (Ethernet task owns the socket)
+  - `0x02` (IPv4): reassemble into a packet store slot → slot descriptor on xEthernetTxQueue → W5500 (Ethernet task owns the socket)
   - `0x1E` (Signaling): `Signaling_ProcessRxFrame()`
   - `0x1F` (TDMA allocation, clients): `TDMA_SlaveAllocExploitation()`
   - `0x00` (NULL): no-op
@@ -229,10 +232,10 @@ temperature check/recalibration. It checks in with the watchdog.
   - master: destination in the radio IP range → `lookfor_client_ID_from_IP()` → `Radio_SegmentAndPush()`
   - client: inside subnet but outside own range, or outside subnet with default route → to the master (`my_radio_client_ID`), only when connected (state 2)
   - **FDD downlink**: UDP/6716 to the modem IP on an FDD-down master → `Radio_InjectRawFrame()`
-- **radio → LAN**: the radio task posts reassembled IPv4 packets (14 bytes header space + datagram) to `xEthernetTxQueue`; `IPv4_from_radio()` routes them:
+- **radio → LAN**: the radio task reassembles IPv4 packets (14 bytes header space + datagram) into packet store slots and posts a 4-byte descriptor (`PktDesc_t`) to `xEthernetTxQueue`. The Ethernet task reads each packet into its `rx_buffer`, frees the slot, and `IPv4_from_radio()` routes it:
   - master: LAN IP (inside subnet, outside radio range) or default gateway → Ethernet; radio-range IP → forwarded to another client (hairpin)
   - client: destination in own DHCP range → Ethernet
-  - Ethernet delivery fills source MAC/ethertype and resolves the destination MAC with `DHCP_ARP_LookforMACFromIP()`; on a miss one packet is parked in `temp_Eth_buffer` and an ARP request is sent; the ARP reply (`ARPClientAnswerTreatment` → `Eth_FlushTempBuffer`) releases it
+  - Ethernet delivery fills source MAC/ethertype and resolves the destination MAC with `DHCP_ARP_LookforMACFromIP()`; on a miss one packet stays in its packet store slot (header written back) and an ARP request is sent; the ARP reply (`ARPClientAnswerTreatment` → `Eth_FlushTempBuffer`) streams it slot → W5500 in 256-byte chunks and frees the slot, and a held packet is dropped after 1 s
   - the IPv4 total-length field is validated against the received size before it is used
 - **ARP module** (`task_dhcp_arp.c`, called from this task): proxy ARP (master answers for the radio range, client for in-subnet addresses outside its range, gratuitous ARP ignored), learning from replies, `ARP_ClientRequest()`, ageing (2-stage timeout: status 2 → 3 → 0). The 32-entry table is shared with the DHCP server (critical sections protect it)
 - `Eth_SendRawFrame()` waits up to ~10 ms for W5500 TX space; `W5500_SendData()` already issues SEND
@@ -425,12 +428,13 @@ Protocol Switch:
     │       ↓
     │   Parse segmenter byte
     │   Continuity check (seg_counter == prev + 1)
-    │   Append to reassembly buffer
+    │   PktStore_Write() segment into the LID's slot (offset 14 + received)
     │   If last_flag set:
     │       ↓
-    │   ProcessIPv4Packet() → xEthernetTxQueue
+    │   ForwardIPv4Packet() → {slot, lid, len} on xEthernetTxQueue
     │       ↓
-    │   task_ethernet.c → W5500_WritePacket()
+    │   task_ethernet.c: PktStore_Read() into rx_buffer, free slot,
+    │   IPv4_from_radio() → Eth_SendRawFrame()
     │       ↓
     │   Ethernet Output
     │
@@ -442,12 +446,13 @@ Protocol Switch:
 ```
 
 **Reassembly Details**:
-- **Per-Client Buffers**: Separate 1600-byte buffer for each client (lazy allocation)
+- **Per-Client Slots**: each LID reassembles into its own packet store slot (1600 bytes), taken from the pool on the first segment and handed to the Ethernet task on the last one
 - **Continuity Checking**: 
   - `seg_counter` must increment by 1 for each segment
   - `pkt_counter` must match across all segments of same packet
   - Mismatch triggers buffer reset and error counter increment
-- **Idle Timeout**: Buffers freed after 60 seconds of inactivity to prevent heap fragmentation
+- **Stale Slots**: a slot that gets no segment for 2 s goes back to the pool; no heap allocation on the data path
+- **Drops (counted, `show buffers`)**: no free slot, descriptor queue full, external SRAM I/O error
 - **Buffer Offset**: IPv4 data stored at offset +14 to reserve space for Ethernet header
 
 ---
@@ -540,7 +545,7 @@ Each entry:   [client_addr:1] [slot_number:1] [TA_correction:2]
 - `0x1F`: TDMA allocation frame (master → clients)
 
 **Client ID Byte**: Identifies sender/receiver
-- `0x00-0x3F`: Normal client addresses (master assigns)
+- `0x00-0x06`: Client addresses (master assigns; up to 7 clients, `RADIO_ADDR_TABLE_SIZE`). Seven is also the TDMA allocator's limit: slow clients share two 4-phase multi-frame slots, and the discovery slot uses the 8th position
 - `0x7E`: Discovery (unregistered client seeking master)
 - `0x7F`: Broadcast (master → all clients)
 
@@ -614,45 +619,60 @@ typedef struct {
 ### Heap Management
 
 **Allocator**: FreeRTOS heap_4.c (first-fit with coalescing)  
-**Heap Size**: 16,384 bytes (16 KB)  
+**Heap Size**: 29,696 bytes (29 KB)  
 **Configuration**: `FreeRTOSConfig.h` → `configTOTAL_HEAP_SIZE`
 
-**Heap Usage**:
+**Heap usage** (estimate from the source; check `show memory` on the unit):
 ```
-FreeRTOS Overhead:
-├── Task Control Blocks (TCBs): 9 tasks × ~100 bytes = 900 bytes
-├── Task Stacks: (See task descriptions above) ≈ 10 KB
-├── Queues: 4 queues × ~200 bytes each = 800 bytes
-├── Mutexes: 3 mutexes × ~100 bytes each = 300 bytes
-└── Available for dynamic allocation: ~4 KB
+Allocated at boot, never freed:
+├── 11 task stacks (table below)                      12,224 bytes
+├── 11 TCBs (~424 bytes each, newlib reent + stats)  ~4,840 bytes
+├── xEthernetTxQueue: 8 x PktDesc_t (4 bytes)          ~120 bytes
+├── Signaling RX queue: 3 x 368 bytes                ~1,190 bytes
+├── Ethernet task rx_buffer                           1,608 bytes
+├── Mutexes + event group                              ~390 bytes
+└── Packet store, internal fallback only: 3 x 1600    4,808 bytes
 
-Dynamic Allocations (on demand):
-├── Reassembly buffers: 1600 bytes × 4 clients (lazy) = 6400 bytes max
-├── CLI buffers: ~512 bytes (telnet + serial)
-└── Temporary buffers: ~1 KB
+Free after boot: ~9.3 KB with external SRAM, ~4.5 KB without it
 ```
 
-**Critical Constraint**: Total heap usage must stay under 16 KB to avoid malloc failures.
+There is no allocation on the packet data path: radio → LAN packets wait in the packet store.
 
----
+### Packet Store (`Application/Memory/pkt_store.c`)
+
+Radio → LAN packets wait in fixed-size slots instead of internal RAM. Only small descriptors are kept internally.
+
+| | External backend | Internal fallback |
+|---|---|---|
+| When | 23LC1024 present and the boot pattern test of 0x00000-0x10FFF passes | chip absent, or init/test failed |
+| Slots | 32 x 1600 B (2 KB stride from 0x01000) | 3 x 1600 B, allocated once from the heap at boot |
+| Internal RAM | 32-bit free bitmap | 4,808 bytes of heap |
+
+- **Ownership**: a slot has one owner at a time. Radio task: free → filling. Descriptor on `xEthernetTxQueue` → Ethernet task, which frees it (or keeps it while an ARP reply is pending).
+- **API**: `PktStore_Alloc/Free` (critical section around the bitmap), `PktStore_Write/Read(slot, offset, buf, len)`. Task context only: the external backend takes `xSPI3Mutex`.
+- **SPI3 sharing**: the SRAM and the W5500 share SPI3. Both drivers release the mutex at least every 512 bytes, so the radio task (priority 7) waits at most ~0.5 ms. Priority inheritance boosts the holder.
+- **Boot**: `PktStore_Init()` runs after `ExtSRAM_Init/Test` in `main.c` and sets `is_SRAM_ext` to the backend actually used. The boot log says which one.
+- **Diagnostics**: `show buffers` prints the backend, free/lowest-free slots, queue fill, drop counters (no slot / queue full / I/O error), the slowest SRAM access, the LIDs being reassembled and the ARP-held slot.
 
 ### Stack Sizing
 
-Each task has a statically allocated stack (word-sized, 4 bytes/word):
+Task stacks come from the FreeRTOS heap (word-sized, 4 bytes/word). Check the high-water marks with `show tasks`.
 
-| Task             | Stack Words | Stack Bytes | Rationale                           |
-|------------------|-------------|-------------|-------------------------------------|
-| Radio Combined   | 240         | 960         | Large for FEC buffers + recursion   |
-| TDMA             | 160         | 640         | Timing calculations, allocation     |
-| Signaling        | 128         | 512         | Frame processing                    |
-| Ethernet         | 200         | 800         | Segmentation logic                  |
-| DHCP/ARP         | 160         | 640         | DHCP transaction handling           |
-| SNMP             | 160         | 640         | SNMP PDU parsing                    |
-| Telnet           | 160         | 640         | TCP socket + CLI processing         |
-| Serial CLI       | 512         | 2048        | UART buffers + CLI processing       |
-| Monitor          | 128         | 512         | Simple periodic checks              |
+| Task       | Stack Words | Stack Bytes |
+|------------|-------------|-------------|
+| Radio      | 320         | 1280        |
+| TDMA       | 320         | 1280        |
+| Signaling  | 320         | 1280        |
+| Ethernet   | 224         | 896         |
+| DHCP/ARP   | 144         | 576         |
+| SNMP       | 160         | 640         |
+| Telnet     | 352         | 1408        |
+| HTTP       | 352         | 1408        |
+| SerialCLI  | 384         | 1536        |
+| Watchdog   | 256         | 1024        |
+| Monitor    | 224         | 896         |
 
-**Total**: ~7.3 KB for application task stacks
+**Total**: 12,224 bytes from the heap. The idle (128 words) and timer service (256 words) task stacks are static.
 
 **Stack Overflow Detection**: FreeRTOS stack overflow checking enabled (`configCHECK_FOR_STACK_OVERFLOW 2`)
 
@@ -939,7 +959,7 @@ LDFLAGS += -Wl,--gc-sections -Wl,-Map=build/NPR70_FreeRTOS.map
 #define configUSE_PREEMPTION              1      // Preemptive scheduling
 #define configCPU_CLOCK_HZ                80000000  // 80 MHz
 #define configTICK_RATE_HZ                1000   // 1 ms tick
-#define configTOTAL_HEAP_SIZE             16384  // 16 KB heap
+#define configTOTAL_HEAP_SIZE             (29 * 1024)  // 29 KB heap
 #define configMINIMAL_STACK_SIZE          128    // 128 words (512 bytes)
 #define configMAX_PRIORITIES              8      // Priority 0-7
 #define configCHECK_FOR_STACK_OVERFLOW    2      // Enable overflow detection
@@ -998,6 +1018,6 @@ LDFLAGS += -Wl,--gc-sections -Wl,-Map=build/NPR70_FreeRTOS.map
 
 ---
 
-**Document Version**: 1.0  
-**Last Updated**: June 7, 2026  
+**Document Version**: 1.1  
+**Last Updated**: December 22, 2026  
 **Author**: OH3HZB (FreeRTOS port architecture)

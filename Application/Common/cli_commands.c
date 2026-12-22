@@ -9,6 +9,7 @@
 #include "cli_commands.h"
 #include "app_common.h"
 #include "config_flash.h"
+#include "pkt_store.h"
 #include "task_radio_combined.h"
 #include "radio_core.h"
 #include "task_monitor.h"
@@ -640,30 +641,42 @@ int CLI_ProcessCommand(CLI_Context_t *ctx, const char *cmd) {
             len = strlen((char *)tx_data);
         }
         else if (strcmp(param1, "buffers") == 0 || strcmp(param1, "static") == 0) {
-            /* Radio -> LAN packet reassembly buffers (one per client LID, allocated on demand) */
-            uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-            unsigned buf_size = GetActiveEthernetPacketDataSize();
-            unsigned allocated = 0;
+            /* Radio -> LAN packet store (pkt_store.h): reassembly, Ethernet hand-off, ARP hold */
+            const PktStoreStats_t *ps = PktStore_GetStats();
+            int8_t held = Eth_GetHeldSlot();
+            int reassembling = 0;
 
-            len = snprintf((char *)tx_data, ctx->response_size, "Reassembly buffers (%u bytes each):\r\n", buf_size);
-            for (int i = 0; i < RADIO_ADDR_TABLE_SIZE && len < ((int)ctx->response_size - 90); i++) {
-                if (ethernet_buffer[i] != NULL) {
-                    uint32_t last = buffer_last_used_ms[i];
-                    allocated++;
+            len = snprintf((char *)tx_data, ctx->response_size,
+                           "Packet store: %s, %u slots x %u B\r\n"
+                           "  Free: %u (lowest %u)  Ethernet TX queue: %u of %u\r\n"
+                           "  Dropped: no slot %lu, queue full %lu, SRAM I/O error %lu\r\n",
+                           ps->external ? "external SRAM" : "internal RAM (no external SRAM)",
+                           (unsigned)ps->total, (unsigned)PKT_SLOT_DATA_SIZE,
+                           (unsigned)ps->free_now, (unsigned)ps->min_free,
+                           xEthernetTxQueue ? (unsigned)uxQueueMessagesWaiting(xEthernetTxQueue) : 0U,
+                           (unsigned)PKT_DESC_QUEUE_DEPTH,
+                           (unsigned long)ps->alloc_fail, (unsigned long)ps->queue_full,
+                           (unsigned long)ps->io_err);
+            if (ps->external) {
+                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                                "  Slowest SRAM access: %lu us\r\n", (unsigned long)ps->io_max_us);
+            }
+            len += snprintf((char *)tx_data + len, ctx->response_size - len, "  Reassembling:");
+            for (int i = 0; i < RADIO_ADDR_TABLE_SIZE && len < ((int)ctx->response_size - 60); i++) {
+                uint32_t idle_ms;
+                int8_t slot = RadioTask_GetReassemblySlot((uint8_t)i, &idle_ms);
+                if (slot != PKT_SLOT_NONE) {
                     len += snprintf((char *)tx_data + len, ctx->response_size - len,
-                                    "  LID %d: allocated, idle %lu ms\r\n", i,
-                                    (unsigned long)((now >= last) ? (now - last) : 0U));
-                } else {
-                    len += snprintf((char *)tx_data + len, ctx->response_size - len,
-                                    "  LID %d: not allocated\r\n", i);
+                                    " LID%d(slot %d, %lu ms)", i, (int)slot, (unsigned long)idle_ms);
+                    reassembling++;
                 }
             }
-            len += snprintf((char *)tx_data + len, ctx->response_size - len,
-                            "In use: %u of %d (%u bytes); idle ones are freed after 60 s\r\n"
-                            "Ethernet TX queue: %u of %d packets waiting\r\n",
-                            allocated, RADIO_ADDR_TABLE_SIZE, allocated * buf_size,
-                            xEthernetTxQueue ? (unsigned)uxQueueMessagesWaiting(xEthernetTxQueue) : 0U,
-                            ETHERNET_TX_QUEUE_SIZE_EXTERNAL);
+            len += snprintf((char *)tx_data + len, ctx->response_size - len, "%s\r\n",
+                            reassembling ? "" : " none");
+            if (held != PKT_SLOT_NONE) {
+                len += snprintf((char *)tx_data + len, ctx->response_size - len,
+                                "  Waiting for ARP: slot %d\r\n", (int)held);
+            }
         }
         else if (strcmp(param1, "dhcp") == 0 || strcmp(param1, "DHCP_ARP") == 0) {
             len = snprintf((char *)tx_data, ctx->response_size,

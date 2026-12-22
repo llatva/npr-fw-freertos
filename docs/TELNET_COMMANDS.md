@@ -97,6 +97,7 @@ When relevant, successful `set` operations now also apply side effects immediate
 - `config` - Current configuration
 - `tasks` - FreeRTOS task list
 - `memory` - Memory usage
+- `buffers` or `static` - Radio -> LAN packet store: backend (external SRAM or internal fallback), free slots, Ethernet TX queue fill, drop counters, slowest SRAM access, LIDs being reassembled, packet waiting for ARP
 - `dhcp` or `DHCP_ARP` - DHCP/ARP table
 
 ## Examples
@@ -153,6 +154,12 @@ Memory Usage:
   Heap Free: 8192 bytes
   Heap Min:  7456 bytes
   RAM Used:  64648 / 65536 (98.9%)
+CLI@OH1CALL> show buffers
+Packet store: external SRAM, 32 slots x 1600 B
+  Free: 31 (lowest 27)  Ethernet TX queue: 0 of 8
+  Dropped: no slot 0, queue full 0, SRAM I/O error 0
+  Slowest SRAM access: 410 us
+  Reassembling: LID2(slot 0, 3 ms)
 CLI@OH1CALL> show config
 Configuration:
   Network ID: 5

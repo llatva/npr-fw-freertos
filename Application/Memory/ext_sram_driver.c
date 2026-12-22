@@ -106,60 +106,68 @@ HAL_StatusTypeDef ExtSRAM_SetMode(ExtSRAM_Context_t *ctx, uint8_t mode)
     return status;
 }
 
+/* One READ/WRITE command per chunk, and the SPI3 mutex (shared with the W5500) is
+ * released between chunks so no task holds the bus for more than ~0.3 ms. */
+#define SRAM_MAX_CHUNK          512U
+
+static HAL_StatusTypeDef ExtSRAM_Xfer(ExtSRAM_Context_t *ctx, uint8_t opcode, uint8_t *data,
+                                      uint32_t address, uint16_t size)
+{
+    HAL_StatusTypeDef status;
+    uint8_t cmd[4];
+    uint8_t dummy_rx[4];
+
+    if (ExtSRAM_SPI_Lock(ctx) != HAL_OK) {
+        return HAL_TIMEOUT;
+    }
+
+    cmd[0] = opcode;                         /* 24-bit address, sequential mode */
+    cmd[1] = (address >> 16) & 0xFF;
+    cmd[2] = (address >> 8) & 0xFF;
+    cmd[3] = address & 0xFF;
+
+    ExtSRAM_CS_Low(ctx);
+    status = HAL_SPI_TransmitReceive(ctx->hspi, cmd, dummy_rx, 4, SRAM_SPI_TIMEOUT);
+    if (status == HAL_OK) {
+        if (opcode == SRAM_CMD_READ) {
+            /* RX-only: MOSI content after the address phase is ignored by the SRAM */
+            status = HAL_SPI_Receive(ctx->hspi, data, size, SRAM_SPI_TIMEOUT);
+        } else {
+            status = HAL_SPI_Transmit(ctx->hspi, data, size, SRAM_SPI_TIMEOUT);
+        }
+    }
+    ExtSRAM_CS_High(ctx);
+    ExtSRAM_SPI_Unlock(ctx);
+    return status;
+}
+
+static HAL_StatusTypeDef ExtSRAM_Access(ExtSRAM_Context_t *ctx, uint8_t opcode, uint8_t *data,
+                                        uint32_t address, uint16_t size)
+{
+    HAL_StatusTypeDef status = HAL_OK;
+
+    if (ctx == NULL || data == NULL || size == 0) {
+        return HAL_ERROR;
+    }
+    if ((address + size) > SRAM_MAX_SIZE) {
+        return HAL_ERROR;
+    }
+    while (size > 0U && status == HAL_OK) {
+        uint16_t n = (size > SRAM_MAX_CHUNK) ? (uint16_t)SRAM_MAX_CHUNK : size;
+        status = ExtSRAM_Xfer(ctx, opcode, data, address, n);
+        data += n;
+        address += n;
+        size = (uint16_t)(size - n);
+    }
+    return status;
+}
+
 /**
   * @brief  Read data from external SRAM
   */
 HAL_StatusTypeDef ExtSRAM_Read(ExtSRAM_Context_t *ctx, uint8_t *data, uint32_t address, uint16_t size)
 {
-    HAL_StatusTypeDef status;
-    uint8_t cmd[4];
-    uint8_t dummy_rx[4];
-    
-    if (ctx == NULL || data == NULL || size == 0) {
-        return HAL_ERROR;
-    }
-    
-    /* Check address bounds */
-    if ((address + size) > SRAM_MAX_SIZE) {
-        return HAL_ERROR;
-    }
-    
-    /* Lock SPI bus */
-    if (ExtSRAM_SPI_Lock(ctx) != HAL_OK) {
-        return HAL_ERROR;
-    }
-    
-    /* Prepare READ command with 24-bit address */
-    cmd[0] = SRAM_CMD_READ;
-    cmd[1] = (address >> 16) & 0xFF;
-    cmd[2] = (address >> 8) & 0xFF;
-    cmd[3] = address & 0xFF;
-    
-    ExtSRAM_CS_Low(ctx);
-    
-    /* Send command and address */
-    status = HAL_SPI_TransmitReceive(ctx->hspi, cmd, dummy_rx, 4, SRAM_SPI_TIMEOUT);
-    if (status != HAL_OK) {
-        ExtSRAM_CS_High(ctx);
-        ExtSRAM_SPI_Unlock(ctx);
-        return status;
-    }
-    
-    /* Read data (in chunks if needed for large transfers) */
-    uint16_t remaining = size;
-    uint16_t offset = 0;
-    while (remaining > 0 && status == HAL_OK) {
-        uint16_t chunk_size = (remaining > 512) ? 512 : remaining;
-        /* RX-only: MOSI content after the address phase is ignored by the SRAM */
-        status = HAL_SPI_Receive(ctx->hspi, data + offset, chunk_size, SRAM_SPI_TIMEOUT);
-        offset += chunk_size;
-        remaining -= chunk_size;
-    }
-    
-    ExtSRAM_CS_High(ctx);
-    ExtSRAM_SPI_Unlock(ctx);
-    
-    return status;
+    return ExtSRAM_Access(ctx, SRAM_CMD_READ, data, address, size);
 }
 
 /**
@@ -167,54 +175,7 @@ HAL_StatusTypeDef ExtSRAM_Read(ExtSRAM_Context_t *ctx, uint8_t *data, uint32_t a
   */
 HAL_StatusTypeDef ExtSRAM_Write(ExtSRAM_Context_t *ctx, const uint8_t *data, uint32_t address, uint16_t size)
 {
-    HAL_StatusTypeDef status;
-    uint8_t cmd[4];
-    uint8_t dummy_rx[4];
-    
-    if (ctx == NULL || data == NULL || size == 0) {
-        return HAL_ERROR;
-    }
-    
-    /* Check address bounds */
-    if ((address + size) > SRAM_MAX_SIZE) {
-        return HAL_ERROR;
-    }
-    
-    /* Lock SPI bus */
-    if (ExtSRAM_SPI_Lock(ctx) != HAL_OK) {
-        return HAL_ERROR;
-    }
-    
-    /* Prepare WRITE command with 24-bit address */
-    cmd[0] = SRAM_CMD_WRITE;
-    cmd[1] = (address >> 16) & 0xFF;
-    cmd[2] = (address >> 8) & 0xFF;
-    cmd[3] = address & 0xFF;
-    
-    ExtSRAM_CS_Low(ctx);
-    
-    /* Send command and address */
-    status = HAL_SPI_TransmitReceive(ctx->hspi, cmd, dummy_rx, 4, SRAM_SPI_TIMEOUT);
-    if (status != HAL_OK) {
-        ExtSRAM_CS_High(ctx);
-        ExtSRAM_SPI_Unlock(ctx);
-        return status;
-    }
-    
-    /* Write data (in chunks if needed for large transfers) */
-    uint16_t remaining = size;
-    uint16_t offset = 0;
-    while (remaining > 0 && status == HAL_OK) {
-        uint16_t chunk_size = (remaining > 512) ? 512 : remaining;
-        status = HAL_SPI_Transmit(ctx->hspi, (uint8_t *)(data + offset), chunk_size, SRAM_SPI_TIMEOUT);
-        offset += chunk_size;
-        remaining -= chunk_size;
-    }
-    
-    ExtSRAM_CS_High(ctx);
-    ExtSRAM_SPI_Unlock(ctx);
-    
-    return status;
+    return ExtSRAM_Access(ctx, SRAM_CMD_WRITE, (uint8_t *)data, address, size);
 }
 
 /**
@@ -393,7 +354,7 @@ HAL_StatusTypeDef ExtSRAM_Test(ExtSRAM_Context_t *ctx)
     HAL_StatusTypeDef status = HAL_OK;
     uint8_t write_data[32] = "SRAM Test Data - NPR70";
     uint8_t read_data[32] = {0};
-    uint32_t test_address = 0x1000;
+    uint32_t test_address = 0x0000;   /* reserved area, outside the packet slot pool */
     
     if (ctx == NULL) {
         return HAL_ERROR;

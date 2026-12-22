@@ -43,6 +43,7 @@
 #include "w5500_driver.h"
 #include "radio_core.h"
 #include "ext_sram_driver.h"
+#include "pkt_store.h"
 #include "config_flash.h"
 #include "watchdog.h"
 #include <stdio.h>
@@ -268,9 +269,8 @@ int main(void)
 #endif /* BRINGUP_STAGE */
 
 #if BRINGUP_STAGE >= 3
-  /* Initialize and TEST external SRAM early - NOW MANDATORY */
-  /* External SRAM is REQUIRED for this firmware to operate */
-  printf("Boot: Checking for external SRAM (REQUIRED)...\r\n");
+  /* External SRAM (optional): holds the radio -> LAN packet slots when present */
+  printf("Boot: Checking for external SRAM...\r\n");
   hsram.hspi = &hspi3;
   hsram.cs_port = GPIOB;
   hsram.cs_pin = GPIO_PIN_0;
@@ -285,26 +285,25 @@ int main(void)
     sram_test_status = ExtSRAM_Test(&hsram);
   }
   
-  /* External SRAM is OPTIONAL (as in the original firmware): without it the RX FIFO
-   * falls back to the internal SRAM2 array. */
+  /* External SRAM is OPTIONAL (as in the original firmware) */
   if (sram_init_status == HAL_OK && sram_test_status == HAL_OK) {
-    is_SRAM_ext = 1;
-    printf("Boot: External SRAM detected and tested OK\r\n");
+    printf("Boot: External SRAM detected, testing the packet pool region...\r\n");
   } else {
-    is_SRAM_ext = 0;
     printf("Boot: No external SRAM (init=%d test=%d) - using internal buffers\r\n",
            (int)sram_init_status, (int)sram_test_status);
   }
+  /* Radio -> LAN packet slots: external SRAM if it passes the full pool test, else a small
+   * internal pool (pkt_store.h). is_SRAM_ext reports the backend actually in use. */
+  is_SRAM_ext = (uint8_t)PktStore_Init(&hsram, sram_init_status == HAL_OK && sram_test_status == HAL_OK);
 
 #endif /* BRINGUP_STAGE */
 
 #if BRINGUP_STAGE >= 2
   /* Radio RX/TX paths use lock-free FIFOs owned by radio_core.c (no FreeRTOS queues) */
-  uint8_t eth_tx_queue_size = ETHERNET_TX_QUEUE_SIZE_EXTERNAL;
+  /* Radio -> Ethernet hand-off carries slot descriptors; the payload stays in the packet store */
+  printf("Boot: Creating queues (EthTx=%u descriptors)...\r\n", (unsigned)PKT_DESC_QUEUE_DEPTH);
 
-  printf("Boot: Creating queues (EthTx=%d)...\r\n", eth_tx_queue_size);
-
-  xEthernetTxQueue = xQueueCreate(eth_tx_queue_size, sizeof(EthernetPacket_t));
+  xEthernetTxQueue = xQueueCreate(PKT_DESC_QUEUE_DEPTH, sizeof(PktDesc_t));
   if (xEthernetTxQueue == NULL) {
     printf("FATAL: Failed to create EthernetTx queue!\r\n");
     Error_Handler();

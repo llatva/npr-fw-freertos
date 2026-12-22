@@ -27,6 +27,7 @@ static uint16_t Config_GenerateMacLS(void);
 static void Config_CopyFromGlobals(FlashConfig_t *config);
 static HAL_StatusTypeDef Config_Flash_ErasePage(uint32_t page);
 static HAL_StatusTypeDef Config_Flash_WritePage(uint32_t addr, const FlashConfig_t *config);
+static uint32_t Config_ImageSize(const FlashConfig_t *config);
 
 /* Private functions ---------------------------------------------------------*/
 
@@ -168,11 +169,22 @@ static int Config_ApplyToGlobals(const FlashConfig_t *config)
     strncpy(CONF_radio_master_callsign, config->radio_master_callsign, 15);
     CONF_radio_master_callsign[15] = '\0';
     
-    /* Radio address table */
+    /* Radio address table (entries beyond the legacy 4 exist only in v3 images) */
     for (int i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
-        CONF_radio_addr_table_IP_begin[i] = config->radio_addr_table_IP_begin[i];
-        CONF_radio_addr_table_IP_size[i] = config->radio_addr_table_IP_size[i];
-        strncpy(CONF_radio_addr_table_callsign[i], config->radio_addr_table_callsign[i], 15);
+        if (i < CONFIG_LEGACY_TABLE_SIZE) {
+            CONF_radio_addr_table_IP_begin[i] = config->radio_addr_table_IP_begin[i];
+            CONF_radio_addr_table_IP_size[i] = config->radio_addr_table_IP_size[i];
+            strncpy(CONF_radio_addr_table_callsign[i], config->radio_addr_table_callsign[i], 15);
+        } else if (config->version >= 3) {
+            int e = i - CONFIG_LEGACY_TABLE_SIZE;
+            CONF_radio_addr_table_IP_begin[i] = config->radio_addr_table_IP_begin_ext[e];
+            CONF_radio_addr_table_IP_size[i] = config->radio_addr_table_IP_size_ext[e];
+            strncpy(CONF_radio_addr_table_callsign[i], config->radio_addr_table_callsign_ext[e], 15);
+        } else {
+            CONF_radio_addr_table_IP_begin[i] = 0;
+            CONF_radio_addr_table_IP_size[i] = 0;
+            CONF_radio_addr_table_callsign[i][0] = '\0';
+        }
         CONF_radio_addr_table_callsign[i][15] = '\0';
     }
     
@@ -252,10 +264,18 @@ static void Config_CopyFromGlobals(FlashConfig_t *config)
     
     /* Radio address table */
     for (int i = 0; i < RADIO_ADDR_TABLE_SIZE; i++) {
-        config->radio_addr_table_IP_begin[i] = CONF_radio_addr_table_IP_begin[i];
-        config->radio_addr_table_IP_size[i] = CONF_radio_addr_table_IP_size[i];
-        strncpy(config->radio_addr_table_callsign[i], CONF_radio_addr_table_callsign[i], 15);
-        config->radio_addr_table_callsign[i][15] = '\0';
+        if (i < CONFIG_LEGACY_TABLE_SIZE) {
+            config->radio_addr_table_IP_begin[i] = CONF_radio_addr_table_IP_begin[i];
+            config->radio_addr_table_IP_size[i] = CONF_radio_addr_table_IP_size[i];
+            strncpy(config->radio_addr_table_callsign[i], CONF_radio_addr_table_callsign[i], 15);
+            config->radio_addr_table_callsign[i][15] = '\0';
+        } else {
+            int e = i - CONFIG_LEGACY_TABLE_SIZE;
+            config->radio_addr_table_IP_begin_ext[e] = CONF_radio_addr_table_IP_begin[i];
+            config->radio_addr_table_IP_size_ext[e] = CONF_radio_addr_table_IP_size[i];
+            strncpy(config->radio_addr_table_callsign_ext[e], CONF_radio_addr_table_callsign[i], 15);
+            config->radio_addr_table_callsign_ext[e][15] = '\0';
+        }
     }
     
     /* IP configuration */
@@ -350,16 +370,26 @@ HAL_StatusTypeDef Config_Flash_Init(void)
 }
 
 /**
+ * @brief Bytes covered by an image of this version: v1/v2 images end at CONFIG_V2_SIZE
+ *        (the flash beyond is erased 0xFF and not part of their CRC).
+ */
+static uint32_t Config_ImageSize(const FlashConfig_t *config)
+{
+    return (config->version >= 3) ? (uint32_t)sizeof(FlashConfig_t) : CONFIG_V2_SIZE;
+}
+
+/**
  * @brief Calculate CRC32 of configuration data
  */
 uint32_t Config_Calculate_CRC32(const FlashConfig_t *config)
 {
     uint32_t crc = 0xFFFFFFFF;
     const uint8_t *data = (const uint8_t *)config;
+    uint32_t size = Config_ImageSize(config);
     
-    /* Calculate CRC over entire structure except the CRC field itself */
+    /* Calculate CRC over the image except the header */
     /* Skip first 12 bytes (magic, version, crc32) */
-    for (size_t i = 12; i < sizeof(FlashConfig_t); i++) {
+    for (size_t i = 12; i < size; i++) {
         crc ^= data[i];
         for (int j = 0; j < 8; j++) {
             if (crc & 1) {

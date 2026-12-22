@@ -8,10 +8,12 @@
   * This task is the single owner of W5500 socket 0 (MACRAW):
   *   - RX: one MACRAW frame at a time (2-byte length prefix handled), ARP goes to the
   *     ARP module (task_dhcp_arp.c), IPv4 goes through IPv4_to_radio().
-  *   - radio -> LAN: the radio task posts reassembled IPv4 packets (14 bytes of
-  *     header space + IP datagram) to xEthernetTxQueue; they are routed here by
-  *     IPv4_from_radio() (LAN delivery with ARP resolution, forwarding to another
-  *     radio client, or both).
+  *   - radio -> LAN: the radio task reassembles IPv4 packets (14 bytes of header
+  *     space + IP datagram) into packet store slots (pkt_store.h, external SRAM when
+  *     present) and posts a slot descriptor to xEthernetTxQueue. Each packet is read
+  *     into rx_buffer and routed by IPv4_from_radio() (LAN delivery with ARP
+  *     resolution, forwarding to another radio client, or both). This task frees
+  *     every slot it receives, or keeps one while an ARP answer is pending.
   *
   ******************************************************************************
   */
@@ -22,6 +24,7 @@
 #include "task_radio_combined.h"
 #include "task_dhcp_arp.h"
 #include "watchdog.h"
+#include "pkt_store.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -42,12 +45,15 @@ static W5500_Context_t *hw5500 = NULL;
 static uint8_t *rx_buffer = NULL;
 static uint16_t rx_buffer_size = 0;
 
-/* Radio -> LAN packet waiting for an ARP answer (one slot, as in the original) */
-static uint8_t  temp_Eth_buffer[1600] PLACE_IN_SRAM2;
+/* Radio -> LAN packet waiting for an ARP answer (one packet, as in the original). It stays
+ * in its packet store slot; only this task touches these variables. */
+static volatile int8_t temp_Eth_slot = PKT_SLOT_NONE;
 static uint32_t temp_Eth_buff_IP;
 static int      temp_Eth_buff_size = 0;
 static TickType_t temp_Eth_buff_tick;          /* when the packet was put on hold */
 #define TEMP_ETH_HOLD_MS    1000U              /* drop the held packet after this */
+#define ETH_TX_BOUNCE_SIZE  256U               /* slot -> W5500 copy chunk */
+static uint8_t tx_bounce[ETH_TX_BOUNCE_SIZE];
 
 /* Statistics */
 static uint32_t rx_packet_count = 0;
@@ -60,7 +66,9 @@ static uint32_t rx_drop_count = 0;
 /* Private function prototypes -----------------------------------------------*/
 static int  Eth_ReceiveFrame(uint16_t *flen_out);
 static void IPv4_to_radio(uint8_t *eth_frame, int size);
-static void IPv4_from_radio(uint8_t *eth_frame, int size);
+static int  IPv4_from_radio(uint8_t *eth_frame, int size, int8_t slot);
+static void Eth_HoldRelease(void);
+static int  Eth_SendRawFrameFromSlot(const uint8_t *hdr, int8_t slot, uint16_t len);
 static uint8_t lookfor_client_ID_from_IP(uint32_t ip_addr);
 static int  Eth_RouteToRadio(uint32_t dest_IP_addr, uint8_t *client_ID);
 static uint32_t IP_CharToInt(const uint8_t *ip_bytes);
@@ -89,7 +97,7 @@ void EthernetTask_Init(W5500_Context_t *w5500_ctx)
  */
 void vEthernetTask(void *argument)
 {
-    static EthernetPacket_t eth_packet;
+    PktDesc_t desc;
     (void)argument;
 
     printf("Ethernet task started\r\n");
@@ -138,13 +146,26 @@ void vEthernetTask(void *argument)
             }
         }
 
-        /* radio -> LAN: reassembled IPv4 packets from the radio task */
-        while (xQueueReceive(xEthernetTxQueue, &eth_packet, 0) == pdTRUE) {
-            if (eth_packet.length > 14 && eth_packet.length <= sizeof(eth_packet.data)) {
-                IPv4_from_radio(eth_packet.data, eth_packet.length);
+        /* radio -> LAN: reassembled IPv4 packets from the radio task (slot descriptors).
+         * rx_buffer is free here: LAN frames above are fully handled. */
+        while (xQueueReceive(xEthernetTxQueue, &desc, 0) == pdTRUE) {
+            int kept = 0;
+            if (desc.len > 14U && desc.len <= rx_buffer_size &&
+                PktStore_Read(desc.slot, 14U, rx_buffer + 14, (uint16_t)(desc.len - 14U)) == HAL_OK) {
+                memset(rx_buffer, 0, 14);
+                kept = IPv4_from_radio(rx_buffer, desc.len, desc.slot);
             } else {
                 tx_error_count++;
             }
+            if (!kept) {
+                PktStore_Free(desc.slot);
+            }
+        }
+
+        /* held packet whose ARP answer never came */
+        if (temp_Eth_slot != PKT_SLOT_NONE &&
+            (xTaskGetTickCount() - temp_Eth_buff_tick) > pdMS_TO_TICKS(TEMP_ETH_HOLD_MS)) {
+            Eth_HoldRelease();
         }
 
         vTaskDelay(pdMS_TO_TICKS(1));
@@ -290,6 +311,50 @@ int Eth_SendRawFrame(const uint8_t *frame, uint16_t len)
     for (int i = 0; i <= ETH_TX_WAIT_MS; i++) {
         if (W5500_GetTxFreeSize(hw5500, W5500_SOCK_RAW) >= len) {
             if (W5500_SendData(hw5500, W5500_SOCK_RAW, frame, len) == HAL_OK) {
+                tx_packet_count++;
+                return 0;
+            }
+            break;
+        }
+        vTaskDelay(1);
+    }
+    tx_error_count++;
+    return -1;
+}
+
+/**
+ * @brief Send a frame held in a packet store slot: the 14-byte header comes from hdr,
+ *        the payload is copied slot -> W5500 TX buffer in ETH_TX_BOUNCE_SIZE chunks.
+ * @retval 0 on success, -1 on a full TX buffer or a read/write error
+ */
+static int Eth_SendRawFrameFromSlot(const uint8_t *hdr, int8_t slot, uint16_t len)
+{
+    const uint8_t sock_block = W5500_SOCKET_REG_BLOCK(W5500_SOCK_RAW);
+    const uint8_t tx_block = W5500_TX_BUFFER_BLOCK(W5500_SOCK_RAW);
+
+    if (hw5500 == NULL || hdr == NULL || len <= 14U) return -1;
+
+    for (int i = 0; i <= ETH_TX_WAIT_MS; i++) {
+        if (W5500_GetTxFreeSize(hw5500, W5500_SOCK_RAW) >= len) {
+            uint16_t ptr = W5500_ReadWord(hw5500, W5500_Sn_TX_WR0, sock_block);
+            HAL_StatusTypeDef st = W5500_WriteData(hw5500, ptr, tx_block, hdr, 14);
+            for (uint16_t off = 14U; off < len && st == HAL_OK; ) {
+                uint16_t n = (uint16_t)(len - off);
+                if (n > ETH_TX_BOUNCE_SIZE) n = (uint16_t)ETH_TX_BOUNCE_SIZE;
+                st = PktStore_Read(slot, off, tx_bounce, n);
+                if (st == HAL_OK) {
+                    st = W5500_WriteData(hw5500, (uint16_t)(ptr + off), tx_block, tx_bounce, n);
+                }
+                off = (uint16_t)(off + n);
+            }
+            if (st == HAL_OK) {
+                uint8_t ptr_buf[2];
+                ptr = (uint16_t)(ptr + len);
+                ptr_buf[0] = (uint8_t)(ptr >> 8);
+                ptr_buf[1] = (uint8_t)(ptr & 0xFF);
+                st = W5500_WriteData(hw5500, W5500_Sn_TX_WR0, sock_block, ptr_buf, 2);
+            }
+            if (st == HAL_OK && W5500_ExecCommand(hw5500, W5500_SOCK_RAW, W5500_Sn_CR_SEND) == HAL_OK) {
                 tx_packet_count++;
                 return 0;
             }
@@ -490,8 +555,9 @@ static void IPv4_to_radio(uint8_t *eth_frame, int size)
  * @param eth_frame 14 bytes header space (to be filled) + IPv4 datagram
  * @param size      Total size including the 14 header bytes
  */
-static void IPv4_from_radio(uint8_t *eth_frame, int size)
+static int IPv4_from_radio(uint8_t *eth_frame, int size, int8_t slot)
 {
+    int kept = 0;
     uint32_t dest_IP_addr;
     uint32_t LAN_dest_IP = 0;
     uint8_t  loc_client_ID = 0;
@@ -499,16 +565,16 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size)
     int eth_TX_need = 0;
     int radio_tx_need = 0;
 
-    if (size < 14 + 20) return;
+    if (size < 14 + 20) return 0;
 
     dest_IP_addr = IP_CharToInt(eth_frame + 30);
     local_size = (eth_frame[16] << 8) | eth_frame[17];            /* IPv4 total length */
     if (local_size < 20 || local_size + 14 > size) {              /* inconsistent: drop */
         tx_error_count++;
-        return;
+        return 0;
     }
 
-    if (Eth_PingRxReply(eth_frame + 14, local_size)) return;
+    if (Eth_PingRxReply(eth_frame + 14, local_size)) return 0;
 
     if (is_TDMA_master) {
         int in_subnet = (dest_IP_addr & LAN_conf_applied.LAN_subnet_mask) ==
@@ -544,12 +610,18 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size)
         eth_frame[13] = 0x00;
         if (DHCP_ARP_LookforMACFromIP(eth_frame, LAN_dest_IP)) {
             (void)Eth_SendRawFrame(eth_frame, (uint16_t)(local_size + 14));
-        } else {
-            /* hold the packet until the ARP reply arrives (Eth_FlushTempBuffer) */
+        } else if (slot != PKT_SLOT_NONE &&
+                   PktStore_Write(slot, 0, eth_frame, 14) == HAL_OK) {
+            /* hold the packet in its slot until the ARP reply arrives (Eth_FlushTempBuffer);
+             * the header (source MAC, ethertype) is stored with it */
+            Eth_HoldRelease();                                    /* one held packet, as in the original */
             temp_Eth_buff_IP = LAN_dest_IP;
             temp_Eth_buff_size = local_size + 14;
             temp_Eth_buff_tick = xTaskGetTickCount();
-            memcpy(temp_Eth_buffer, eth_frame, (size_t)temp_Eth_buff_size);
+            temp_Eth_slot = slot;
+            kept = 1;
+        } else {
+            tx_error_count++;
         }
     }
 
@@ -558,6 +630,21 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size)
             tx_error_count++;
         }
     }
+    return kept;                       /* 1: the slot is now owned by the ARP hold */
+}
+
+static void Eth_HoldRelease(void)
+{
+    if (temp_Eth_slot != PKT_SLOT_NONE) {
+        PktStore_Free(temp_Eth_slot);
+        temp_Eth_slot = PKT_SLOT_NONE;
+    }
+    temp_Eth_buff_size = 0;
+}
+
+int8_t Eth_GetHeldSlot(void)
+{
+    return temp_Eth_slot;
 }
 
 /**
@@ -566,18 +653,22 @@ static void IPv4_from_radio(uint8_t *eth_frame, int size)
  */
 void Eth_FlushTempBuffer(uint32_t loc_IP)
 {
-    if (temp_Eth_buff_size <= 0) {
+    uint8_t hdr[14];
+
+    if (temp_Eth_slot == PKT_SLOT_NONE) {
         return;
     }
     if ((xTaskGetTickCount() - temp_Eth_buff_tick) > pdMS_TO_TICKS(TEMP_ETH_HOLD_MS)) {
-        temp_Eth_buff_size = 0;                                      /* too old: drop */
+        Eth_HoldRelease();                                           /* too old: drop */
         return;
     }
     if (loc_IP == temp_Eth_buff_IP) {
-        if (DHCP_ARP_LookforMACFromIP(temp_Eth_buffer, loc_IP)) {   /* puts the MAC in the header */
-            (void)Eth_SendRawFrame(temp_Eth_buffer, (uint16_t)temp_Eth_buff_size);
+        /* rx_buffer holds the ARP frame being processed: stream from the slot instead */
+        if (PktStore_Read(temp_Eth_slot, 0, hdr, sizeof(hdr)) == HAL_OK &&
+            DHCP_ARP_LookforMACFromIP(hdr, loc_IP)) {                /* puts the MAC in the header */
+            (void)Eth_SendRawFrameFromSlot(hdr, temp_Eth_slot, (uint16_t)temp_Eth_buff_size);
         }
-        temp_Eth_buff_size = 0;
+        Eth_HoldRelease();
     }
 }
 

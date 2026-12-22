@@ -16,9 +16,9 @@ void RadioTask_Init(W5500_Context_t *w5500_ctx);
 /* FreeRTOS task entry */
 void vRadioTask(void *argument);
 
-/* Reassembly buffers shared with other modules (CLI diagnostics) */
-extern uint8_t *ethernet_buffer[RADIO_ADDR_TABLE_SIZE];
-extern uint32_t buffer_last_used_ms[RADIO_ADDR_TABLE_SIZE];
+/* CLI diagnostics: packet store slot a LID is reassembling into (PKT_SLOT_NONE = none)
+ * and the time since its last segment */
+int8_t RadioTask_GetReassemblySlot(uint8_t lid, uint32_t *idle_ms);
 
 /* Segment an IPv4 packet / Ethernet payload and queue it for radio TX.
  * Port of segment_and_push(). Returns 1 if queued, 0 if dropped. */
